@@ -314,16 +314,23 @@ def securizer(func):
         # whether pack_msg additionally ENCRYPTS (cross-dimension); for plain
         # intra-dimension traffic pack_msg produces a plain base64 envelope that
         # the client transparently base64-decodes back.
+        is_public_healthcheck = (
+            request.path == '/healthcheck'
+            and request.method == 'GET'
+            and not was_enveloped
+            and not isinstance(getattr(g, 'source', None), Server)
+        )
+
         if isinstance(rv, dict):
             if request.path == url_for('api_1_0.join') and temp_pub_key:
                 rv = ntwrk.pack_msg2(data=rv, pub_key=temp_pub_key,
                                      priv_key=getattr(getattr(g, 'dimension', None), 'private', None),
                                      cipher_key=cipher_key)
-            elif should_encrypt or was_enveloped:
+            elif (should_encrypt or was_enveloped) and not is_public_healthcheck:
                 rv = ntwrk.pack_msg(data=rv)
 
         if isinstance(rv, list):
-            if should_encrypt or was_enveloped:
+            if (should_encrypt or was_enveloped) and not is_public_healthcheck:
                 rv = ntwrk.pack_msg(data=rv)
 
         if rest:
@@ -364,7 +371,7 @@ def lock_catalog(f):
                         raise
                     return ret
 
-        with lock_scope(Scope.CATALOG):
+        with lock_scope(Scope.CATALOG, retries=5, delay=1):
             try:
                 ret = f(*args, **kw)
             except Exception as e:

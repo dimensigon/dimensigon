@@ -240,7 +240,7 @@ class CatalogManager(mpt.TimerWorker):
                 raise NoServerFound()
 
     def _update_catalog_from_server(self, server):
-        with lock_scope(Scope.UPGRADE, [self.server]):
+        with lock_scope(Scope.UPGRADE, [self.server], identity='00000000-0000-0000-0000-000000000001'):
             resp = ntwrk.get(server, 'api_1_0.catalog',
                              view_data=dict(data_mark=self.catalog_ver.strftime(defaults.DATEMARK_FORMAT)),
                              auth=get_root_auth())

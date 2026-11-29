@@ -1,5 +1,7 @@
 import typing as t
 
+from sqlalchemy import inspect as sa_inspect
+
 from dimensigon.network.low_level import check_host
 from dimensigon.utils.typos import UUID
 from dimensigon.web import db, errors
@@ -58,6 +60,15 @@ class Route(db.Model):
         # avoid cycle import
         from dimensigon.domain.entities import Server
         self.destination = destination
+        # SQLAlchemy 2.x defaults to cascade_backrefs=False, so assigning a new
+        # Route to an already-persistent Server does not add it to that session.
+        if destination is not None:
+            try:
+                sess = sa_inspect(destination).session
+                if sess is not None:
+                    sess.add(self)
+            except Exception:
+                pass
         if isinstance(proxy_server_or_gate, Server):
             proxy_server = proxy_server_or_gate
             gate = None

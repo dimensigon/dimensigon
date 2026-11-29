@@ -199,3 +199,103 @@ class TestCatalogManagerResilience:
         with patch.object(CatalogManager, "catalog_ver", new=property(lambda self: base)):
             cm.catalog_update(data)
             cm._update_catalog_from_server.assert_called_once_with(srv_newest)
+
+
+class TestV302Fixes:
+    """Regression tests for bugs uncovered during v3.0.1 verification (v3.0.2)."""
+
+    def test_set_route_persists_route_in_sqlalchemy2_session(self):
+        from sqlalchemy import create_engine, select
+        from sqlalchemy.orm import sessionmaker
+        from dimensigon.domain.entities import Server, Gate, Route
+        from dimensigon.domain.entities.route import RouteContainer
+        from dimensigon.web import db
+
+        engine = create_engine("sqlite:///:memory:")
+        db.metadata.create_all(engine)
+        Session = sessionmaker(bind=engine, autoflush=False)
+
+        # Insert a server + gate WITHOUT a Route row (matching worker join catalog import)
+        s = Session()
+        srv = Server(name="dm-master", id="11111111-1111-1111-1111-111111111111", me=False)
+        srv.route = None
+        gate = Gate(server=srv, ip="10.42.55.10", port=20194)
+        s.add_all([srv, gate])
+        s.commit()
+        gate_id = gate.id
+        s.close()
+
+        # Simulate RouteManager discovering dm-master in a fresh autoflush=False session
+        rm_sess = Session()
+        loaded = rm_sess.get(Server, "11111111-1111-1111-1111-111111111111")
+        assert loaded.route is None
+        loaded_gate = rm_sess.get(Gate, gate_id)
+        loaded.set_route(RouteContainer(None, loaded_gate, 0))
+        rm_sess.commit()
+        rm_sess.close()
+
+        # Verify in a brand-new session that L_route actually persisted the row
+        verify_sess = Session()
+        routes = verify_sess.execute(select(Route)).scalars().all()
+        assert len(routes) == 1
+        assert routes[0].destination_id == "11111111-1111-1111-1111-111111111111"
+        assert routes[0].gate_id == gate_id
+        assert routes[0].cost == 0
+        verify_sess.close()
+
+    def test_lock_unlock_falls_back_to_root_identity_without_jwt_context(self):
+        from dimensigon.domain.entities.locker import Scope
+        from dimensigon.use_cases.lock import lock_unlock
+
+        fake_srv = _FakeServer(id="srv-1", name="dm-master")
+        ok_resp = SimpleNamespace(code=200)
+
+        with patch("dimensigon.use_cases.lock.get_jwt_identity",
+                   side_effect=RuntimeError("You must call @jwt_required()")), \
+             patch("dimensigon.use_cases.lock.create_access_token", return_value="fake-tok") as mock_tok, \
+             patch("dimensigon.use_cases.lock.run", return_value=[ok_resp]):
+            lock_unlock("U", Scope.UPGRADE, [fake_srv])
+            mock_tok.assert_called_once_with("00000000-0000-0000-0000-000000000001")
+
+    def test_catalog_update_from_server_passes_root_identity_to_lock_scope(self):
+        cm = CatalogManager.__new__(CatalogManager)
+        cm._server = _FakeServer(id="master-id", name="dm-master")
+        cm.logger = MagicMock()
+        cm.db_update_catalog = MagicMock()
+        peer = _FakeServer(id="web2-id", name="dm-web2")
+        fake_resp = SimpleNamespace(code=200, msg={"Vault": []})
+        now = dt.datetime(2026, 11, 29, 18, 0, 0, tzinfo=dt.timezone.utc)
+
+        with patch("dimensigon.use_cases.catalog.lock_scope") as mock_lock, \
+             patch("dimensigon.use_cases.catalog.ntwrk.get", return_value=fake_resp), \
+             patch("dimensigon.use_cases.catalog.get_root_auth", return_value=None), \
+             patch.object(CatalogManager, "catalog_ver", new=property(lambda self: now)):
+            mock_lock.return_value.__enter__.return_value = None
+            cm._update_catalog_from_server(peer)
+            mock_lock.assert_called_once()
+            _, kwargs = mock_lock.call_args
+            assert kwargs.get("identity") == "00000000-0000-0000-0000-000000000001"
+
+    def test_public_get_healthcheck_not_encrypted_by_securizer(self):
+        from dimensigon.web.decorators import securizer
+
+        app = Flask(__name__)
+        app.config["SECURIZER"] = True
+        app.config["SECURIZER_MODE"] = "auto"
+
+        @app.route("/api/v1.0/join", endpoint="api_1_0.join")
+        def _join():
+            return {}
+
+        @app.route("/healthcheck", methods=["GET"])
+        @securizer
+        def _hc():
+            return {"status": "ok", "cluster": {"alive": ["dm-master"]}}
+
+        with app.test_request_context("/healthcheck", method="GET"):
+            g.source = "10.42.55.1"
+            with patch("dimensigon.domain.entities.dimension.Dimension.is_same_dimension", return_value=False):
+                resp = app.full_dispatch_request()
+                data = resp.get_json()
+                assert data == {"status": "ok", "cluster": {"alive": ["dm-master"]}}
+                assert "enveloped_data" not in data

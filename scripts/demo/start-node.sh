@@ -11,6 +11,7 @@ PASSWORD="${DM_ROOT_PASSWORD:-demo123}"
 echo "[demo] Starting Dimensigon demo node..."
 
 DM_DB="${HOME}/.dimensigon/dimensigon.db"
+mkdir -p "${HOME}/.dimensigon/logs" "${HOME}/.dimensigon/.ssl"
 
 # Create new dimension if configured (master only) and not already initialized
 if [ "${DIMENSIGON_INIT_NEW}" = "true" ] && [ -n "${DIMENSION_NAME}" ]; then
@@ -52,7 +53,13 @@ if [ -n "${DM_JOIN_SERVER}" ]; then
 
             if [ -n "$JOIN_TOKEN" ] && [ "$JOIN_TOKEN" != "" ]; then
                 echo "[demo] Got join token, joining dimension..."
-                dimensigon join "${MASTER}" "$JOIN_TOKEN" --port "${MASTER_PORT}" 2>&1 || echo "[demo] Join may have already completed"
+                for attempt in 1 2 3 4 5; do
+                    if dimensigon join "${MASTER}" "$JOIN_TOKEN" --port "${MASTER_PORT}" 2>&1; then
+                        break
+                    fi
+                    echo "[demo] Join attempt ${attempt} failed (catalog lock race?), retrying in 3s..."
+                    sleep 3
+                done
             else
                 echo "[demo] Could not get join token from API"
                 # Try using dimensigon token command format

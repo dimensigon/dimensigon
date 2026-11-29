@@ -75,7 +75,11 @@ def lock_unlock(action: str, scope: Scope, servers: t.List[Server], applicant=No
     if identity:
         token = create_access_token(identity)
     else:
-        token = create_access_token(get_jwt_identity())
+        try:
+            jwt_identity = get_jwt_identity()
+        except RuntimeError:
+            jwt_identity = None
+        token = create_access_token(jwt_identity or '00000000-0000-0000-0000-000000000001')
     auth = HTTPBearerAuth(token)
     if action == 'U':
         pool_responses = run(

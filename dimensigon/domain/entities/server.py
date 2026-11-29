@@ -315,7 +315,15 @@ class Server(UUIDistributedEntityMixin, SoftDeleteMixin, db.Model):
 
     def set_route(self, proxy_route, gate=None, cost=None):
         if self.route is None:
-            self.route = Route(destination=self)
+            r = Route(destination=self)
+            try:
+                from sqlalchemy import inspect as sa_inspect
+                sess = sa_inspect(self).session
+                if sess is not None:
+                    sess.add(r)
+            except Exception:
+                pass
+            self.route = r
         if isinstance(proxy_route, RouteContainer):
             self.route.set_route(proxy_route)
         elif isinstance(proxy_route, Route):
