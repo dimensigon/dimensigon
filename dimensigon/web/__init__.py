@@ -372,8 +372,12 @@ def _register_ws_routes(app):
 
 def load_global_data_into_context():
     from flask import request, current_app
-    # Skip heavy setup for health and WebManager endpoints (they have their own auth)
-    if request.path.startswith('/health') or request.path.startswith('/metrics') or request.path.startswith('/dm-webmanager'):
+    # Skip heavy setup for liveness/metrics/WebManager endpoints (they have their own auth).
+    # Note: do NOT match '/healthcheck' here — it is the authenticated mesh peer
+    # healthcheck/heartbeat endpoint and requires g.source, g.server, and g.dimension.
+    if (request.path == '/health' or request.path.startswith('/health/')
+            or request.path == '/metrics' or request.path.startswith('/metrics/')
+            or request.path.startswith('/dm-webmanager')):
         return
     from dimensigon.domain.entities import Server, Dimension
     from dimensigon.web.decorators import set_source

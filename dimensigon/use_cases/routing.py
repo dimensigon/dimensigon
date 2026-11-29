@@ -56,7 +56,7 @@ def check_gates(server, timeout=5, retries=1, delay=0.5) -> t.Union[RouteContain
             return server.route
 
     for gate in server.gates:
-        if server.route and gate != server.route.gate:
+        if not server.route or gate != server.route.gate:
             if (gate.ip and not gate.ip.is_loopback) or (gate.dns and gate.dns != 'localhost'):
                 if check_host(host=gate.dns or str(gate.ip), port=gate.port, retry=retries, delay=1, timeout=timeout):
                     return RouteContainer(None, gate, 0)
@@ -85,7 +85,7 @@ async def async_check_gates(server, timeout=5, retries=1, delay=1) -> t.Union[Ro
             return server.route
 
     for gate in server.gates:
-        if server.route and gate != server.route.gate:
+        if not server.route or gate != server.route.gate:
             if (gate.ip and not gate.ip.is_loopback) or (gate.dns and gate.dns != 'localhost'):
                 if await async_check_host(host=gate.dns or str(gate.ip), port=gate.port, retry=retries,
                                           delay=1,
@@ -179,17 +179,17 @@ class RouteManager(Worker):
         with self.dm.flask_app.app_context():
             last_shutdown = Parameter.get('last_graceful_shutdown')
 
-            try:
-                last_shutdown = dt.datetime.strptime(last_shutdown, defaults.DATETIME_FORMAT)
-            except:
-                last_shutdown = get_now()
-            else:
-                last_shutdown = last_shutdown
-
-            if self.dm.config.force_scan or last_shutdown < (get_now() - dt.timedelta(seconds=self.refresh_interval)):
+            if last_shutdown is None:
+                # First boot (e.g. immediately after new/join): always scan to populate routes.
                 scan = True
             else:
-                scan = False
+                try:
+                    last_shutdown = dt.datetime.strptime(last_shutdown, defaults.DATETIME_FORMAT)
+                except Exception:
+                    scan = True
+                else:
+                    scan = bool(self.dm.config.force_scan or
+                                last_shutdown < (get_now() - dt.timedelta(seconds=self.refresh_interval)))
             changed_routes = self._loop.run_until_complete(
                 self._async_refresh_route_table(discover_new_neighbours=scan, check_current_neighbours=scan,
                                                 max_num_discovery=None))
@@ -398,9 +398,16 @@ class RouteManager(Worker):
         if neighbours:
             self.logger.debug(f"Getting routing tables from {', '.join([str(s) for s in neighbours])}")
             responses = await asyncio.gather(
-                *[ntwrk.async_get(server, 'api_1_0.routes', auth=get_root_auth()) for server in neighbours])
+                *[ntwrk.async_get(server, 'api_1_0.routes', auth=get_root_auth()) for server in neighbours],
+                return_exceptions=True)
 
-            cr = self._route_table_merge(dict(zip(neighbours, responses)))
+            valid_responses = {}
+            for s, resp in zip(neighbours, responses):
+                if isinstance(resp, Exception):
+                    self.logger.warning(f"Error while getting routing table from {s}: {format_exception(resp)}")
+                else:
+                    valid_responses[s] = resp
+            cr = self._route_table_merge(valid_responses)
             changed_routes.update(cr)
 
         return changed_routes
@@ -433,7 +440,7 @@ class RouteManager(Worker):
                     # check if server has detected me as a neighbour
                     if new_route.get('cost') == 0:
                         # check if I do not have it as a neighbour yet
-                        if likely_proxy_server.route and likely_proxy_server.route.cost != 0:
+                        if not likely_proxy_server.route or likely_proxy_server.route.cost != 0:
                             # check if I have a gate to contact with it
                             route = check_gates(likely_proxy_server)
                             if isinstance(route, RouteContainer):

@@ -9,7 +9,7 @@ import typing as t
 
 import requests
 import rsa
-from flask import current_app, url_for, g, request
+from flask import current_app, url_for, g, request, Response
 from flask_jwt_extended import get_jwt
 from jsonschema import validate
 
@@ -106,9 +106,9 @@ def _proxy_request(request: 'flask.Request', destination: Server, verify=False) 
 
     headers = {key.lower(): value for key, value in request.headers.items()}
 
-    # Let requests reset the host for us.
-    if 'host' in headers:
-        del headers['host']
+    # Let requests reset host and content-length for us.
+    headers.pop('host', None)
+    headers.pop('content-length', None)
 
     headers['d-source'] = headers.get('d-source', '') + ':' + str(g.server.id)
 
@@ -118,7 +118,7 @@ def _proxy_request(request: 'flask.Request', destination: Server, verify=False) 
 
     kwargs['cookies'] = cookies
 
-    return requests.request(request.method, url, verify=verify, **kwargs)
+    return requests.request(request.method, url, verify=verify, timeout=(5, defaults.TIMEOUT_REQUEST), **kwargs)
 
 
 def set_source():
@@ -173,7 +173,7 @@ def forward_or_dispatch(*methods):
                 if destination is None:
                     return errors.format_error_response(errors.EntityNotFound('Server', destination_id))
                 try:
-                    if destination.route.proxy_server or destination.route.gate:
+                    if destination.route and (destination.route.proxy_server or destination.route.gate):
                         logger.debug(f"Forwarding request {request.method} {request.full_path} to {destination.route}")
                         resp = _proxy_request(request=request, destination=destination)
                     else:
@@ -181,7 +181,9 @@ def forward_or_dispatch(*methods):
                 except requests.exceptions.RequestException as e:
                     return errors.format_error_response(errors.ProxyForwardingError(destination, e))
                 else:
-                    return resp.content, resp.status_code, dict(resp.headers)
+                    excluded_headers = {'content-encoding', 'content-length', 'transfer-encoding', 'connection'}
+                    resp_headers = [(k, v) for k, v in resp.headers.items() if k.lower() not in excluded_headers]
+                    return Response(resp.content, status=resp.status_code, headers=resp_headers)
 
             else:
 

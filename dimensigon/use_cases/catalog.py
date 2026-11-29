@@ -191,8 +191,11 @@ class CatalogManager(mpt.TimerWorker):
                                 json={'me': self.dm.server_id,
                                       'heartbeat': cluster_heartbeat_id},
                                 auth=auth) for server in servers]
-        responses = await asyncio.gather(*cos)
+        responses = await asyncio.gather(*cos, return_exceptions=True)
         for server, resp in zip(servers, responses):
+            if isinstance(resp, Exception):
+                self.logger.warning(f"Unable to get Healthcheck from server {server.name}: {resp}")
+                continue
             if resp.ok:
                 id_response = resp.msg.get('server', {}).get('id', '')
                 if id_response and str(server.id) != id_response:
@@ -209,6 +212,8 @@ class CatalogManager(mpt.TimerWorker):
     def check_new_version(self, data: t.Dict[Server, dict]):
         mayor_version, mayor_server = None, None
         for server, hc in data.items():
+            if not hc.get('version'):
+                continue
             remote_version = Version(hc['version'])
             if remote_version > Version(__version__):
                 if mayor_version is None or mayor_version < remote_version:
@@ -218,12 +223,15 @@ class CatalogManager(mpt.TimerWorker):
 
     def catalog_update(self, data: t.Dict[Server, dict]):
         reference_server = None
-        if self.catalog_ver:
+        max_catalog_ver = self.catalog_ver
+        if max_catalog_ver:
             for server, hc_msg in data.items():
-
+                if not hc_msg.get('catalog_version'):
+                    continue
                 new_catalog_ver = dt.datetime.strptime(hc_msg['catalog_version'],
                                                        defaults.DATEMARK_FORMAT)
-                if new_catalog_ver > self.catalog_ver:
+                if new_catalog_ver > max_catalog_ver:
+                    max_catalog_ver = new_catalog_ver
                     reference_server = server
             if reference_server:
                 self.logger.info(f"New catalog found from server {reference_server.name}: {self.catalog_ver}")
