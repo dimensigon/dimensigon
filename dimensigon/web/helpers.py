@@ -297,52 +297,20 @@ def get_servers_from_scope(scope: 'Scope', bypass: t.Union[t.List['Server'], 'Se
     quorum = []
     me = Server.get_current()
     if scope == scope.CATALOG:
-        last_alive_ids = current_app.dm.cluster_manager.get_alive()
-        if me.id not in last_alive_ids:
-            last_alive_ids.append(me.id)
-        all_stmt = select(Server).filter_by(l_ignore_on_lock=False)
-        if isinstance(bypass, list):
+        from sqlalchemy.orm import selectinload
+        all_stmt = select(Server).filter_by(deleted=False, l_ignore_on_lock=False).options(
+            selectinload(Server.route), selectinload(Server.gates)
+        )
+        if isinstance(bypass, list) and bypass:
             all_stmt = all_stmt.where(not_(Server.id.in_([s.id for s in bypass])))
         elif isinstance(bypass, Server):
             all_stmt = all_stmt.where(Server.id != bypass.id)
-        n_servers = db.session.execute(select(func.count()).select_from(all_stmt.subquery())).scalar()
-
-        adult_stmt = all_stmt.where(Server.created_on <= get_now() - defaults.ADULT_NODES)
-        n_adult_nodes = db.session.execute(select(func.count()).select_from(adult_stmt.subquery())).scalar()
-
-        if n_adult_nodes == 0:
-            if n_servers <= defaults.MIN_SERVERS_QUORUM:
-                return db.session.execute(all_stmt.where(Server.id.in_(last_alive_ids)).order_by(
-                    Server.created_on)).scalars().all()
-            else:
-                return db.session.execute(all_stmt.where(Server.id.in_(last_alive_ids)).order_by(
-                    Server.created_on).limit(defaults.MIN_SERVERS_QUORUM)).scalars().all()
-
-        elegible_stmt = adult_stmt.where(Server.id.in_(last_alive_ids))
-        n_elegible = db.session.execute(select(func.count()).select_from(elegible_stmt.subquery())).scalar()
-
-        if n_elegible <= defaults.MIN_SERVERS_QUORUM:
-            return db.session.execute(elegible_stmt).scalars().all()
-        else:
-            servers = db.session.execute(elegible_stmt.order_by(Server.created_on)).scalars().all()
-            if len(servers) < defaults.MIN_SERVERS_QUORUM:
-                return servers
-            else:
-                cost_dict = {}
-                for server in servers:
-                    if server.route and server.route.cost is not None:
-                        if server.route.cost not in cost_dict:
-                            cost_dict[server.route.cost] = []
-                        cost_dict[server.route.cost].append(server)
-                if len(cost_dict) > defaults.MIN_SERVERS_QUORUM:
-                    for v in cost_dict.values():
-                        v.sort(key=lambda x: (x.last_modified_at, x.name))
-                        quorum.append(v[0])
-                else:
-                    quorum.extend(servers[0:defaults.MIN_SERVERS_QUORUM])
-                me = Server.get_current()
-                if me not in quorum:
-                    quorum.append(me)
+        servers = list(db.session.execute(all_stmt.order_by(Server.created_on)).scalars().all())
+        if me is not None and not getattr(me, 'l_ignore_on_lock', False):
+            bypass_ids = {s.id for s in bypass} if isinstance(bypass, list) else ({bypass.id} if isinstance(bypass, Server) else set())
+            if me.id not in bypass_ids and all(s.id != me.id for s in servers):
+                servers.insert(0, me)
+        return servers
     elif scope == scope.UPGRADE:
         quorum = Server.get_current()
     return quorum

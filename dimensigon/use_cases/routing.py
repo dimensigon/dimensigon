@@ -162,15 +162,27 @@ class RouteManager(Worker):
             self._timer = threading.Timer(interval=self.refresh_interval, function=refresh)
             self._timer.start()
 
+        def warmup_refresh():
+            self.refresh_table(discover_new_neighbours=True, check_current_neighbours=True, max_num_discovery=None)
+
         self.session = self._create_session()
         self._timer = threading.Timer(interval=self.refresh_interval, function=refresh)
         self._timer.start()
+        self._warmup_timers = []
+        for delay in (20, 45):
+            if delay < self.refresh_interval:
+                wt = threading.Timer(interval=delay, function=warmup_refresh)
+                wt.daemon = True
+                wt.start()
+                self._warmup_timers.append(wt)
         self._next_send = time.time() + self.send_interval
 
     def shutdown(self):
         self.queue.close()
         self.queue.join_thread()
         self.session.close()
+        for wt in getattr(self, '_warmup_timers', []):
+            wt.cancel()
         if self._timer:
             self._timer.cancel()
             self._timer.join()

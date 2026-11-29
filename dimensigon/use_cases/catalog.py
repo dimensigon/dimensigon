@@ -94,9 +94,22 @@ def update_db_catalog(catalog, check_mismatch=True, logger=None):
 
         db.session.commit()
 
+    # When new Server or Gate catalog entries arrive, immediately discover direct routes
+    if catalog.get('Server') or catalog.get('Gate'):
+        try:
+            from flask import current_app, has_app_context
+            if has_app_context() and not current_app.testing:
+                rm = getattr(getattr(current_app, 'dm', None), 'route_manager', None)
+                if rm is not None:
+                    rm.refresh_table(
+                        discover_new_neighbours=True, check_current_neighbours=False, max_num_discovery=None
+                    )
+        except Exception:
+            pass
+
 
 class CatalogManager(mpt.TimerWorker):
-    INTERVAL_SECS = 5 * 60
+    INTERVAL_SECS = defaults.CATALOG_REFRESH_PERIOD
 
     ###########################
     # START Class Inheritance #
@@ -108,6 +121,20 @@ class CatalogManager(mpt.TimerWorker):
         self._updating = mp.Event()
         self._update_lock = mp.Lock()
         self._server = None
+
+    def _main_loop(self):
+        # Run two early warmup checks (at ~15s and ~35s) after boot so newly joined
+        # workers pull sibling Server/Gate catalog rows within ~30-45s of mesh start.
+        warmup_delays = [min(15, self.INTERVAL_SECS), min(20, self.INTERVAL_SECS)]
+        self.next_time = time.time() + warmup_delays.pop(0)
+        while not self.shutdown_event.is_set():
+            sleep_secs = mpt._sleep_secs(self.MAX_SLEEP_SECS, self.next_time)
+            time.sleep(sleep_secs)
+            if self.next_time and time.time() > self.next_time:
+                self.logger.log(1, "Calling main_func")
+                self.main_func()
+                next_delay = warmup_delays.pop(0) if warmup_delays else self.INTERVAL_SECS
+                self.next_time = time.time() + next_delay
 
     def main_func(self):
         with self._update_lock:
@@ -190,7 +217,8 @@ class CatalogManager(mpt.TimerWorker):
         cos = [ntwrk.async_post(server, 'root.healthcheck',
                                 json={'me': self.dm.server_id,
                                       'heartbeat': cluster_heartbeat_id},
-                                auth=auth) for server in servers]
+                                auth=auth,
+                                timeout=5) for server in servers]
         responses = await asyncio.gather(*cos, return_exceptions=True)
         for server, resp in zip(servers, responses):
             if isinstance(resp, Exception):

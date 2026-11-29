@@ -164,6 +164,7 @@ _lock_add_node = threading.Lock()
 @jwt_required()
 @lock_catalog
 def join_acknowledge(server_id):
+    global fetched_catalog
     server_data = servers_to_be_created.get(server_id, None)
     if not server_data:
         raise errors.EntityNotFound('Server', server_id)
@@ -172,6 +173,15 @@ def join_acknowledge(server_id):
         db.session.add(s)
         db.session.commit()
         current_app.logger.debug(f"Server join acknowledge {s.name}")
+    with _lock:
+        fetched_catalog = (get_now(), None)
+    try:
+        if getattr(getattr(current_app, 'dm', None), 'route_manager', None) is not None:
+            current_app.dm.route_manager.refresh_table(
+                discover_new_neighbours=True, check_current_neighbours=False, max_num_discovery=None
+            )
+    except Exception:
+        pass
     return {}, 204
 
 

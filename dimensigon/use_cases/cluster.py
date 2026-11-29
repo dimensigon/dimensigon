@@ -313,7 +313,9 @@ class ClusterManager(Worker):
                         self._buffer.update(temp_buffer)
                 else:
                     for r in responses:
-                        if not r.ok:
+                        if isinstance(r, Exception):
+                            self.logger.warning(f"Unable to send cluster data: {format_exception(r)}")
+                        elif not r.ok:
                             self.logger.warning(f"Unable to send data to {r.server}: {r}")
 
                 # check if new data arrived during timer execution

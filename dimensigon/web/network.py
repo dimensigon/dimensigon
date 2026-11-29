@@ -406,6 +406,13 @@ async def async_request(method: str, server: t.Union[Server, str], view_or_url: 
         raise_on_error = kwargs.pop('raise_on_error', False)
 
         try:
+            if isinstance(server, Server):
+                from sqlalchemy import inspect as _sa_inspect
+                try:
+                    if _sa_inspect(server).detached:
+                        server = db.session.get(Server, server.id) or server
+                except Exception:
+                    pass
             url = prepare_request(server, view_or_url, view_data or {}, kwargs)
         except Exception as e:
             if raise_on_error:
@@ -429,8 +436,10 @@ async def async_request(method: str, server: t.Union[Server, str], view_or_url: 
                 except (ContentTypeError, ValueError):
                     content = await resp.text()
         except (concurrent.futures.TimeoutError, asyncio.TimeoutError) as e:
+            t_obj = kwargs.get('timeout') or getattr(_session, 'timeout', None) or getattr(_session, '_timeout', None)
+            t_secs = getattr(t_obj, 'total', None)
             exception = TimeoutError(f"Socket timeout reached while trying to connect to {url} "
-                                     f"for {kwargs.get('timeout').total or _session._timeout.total} seconds")
+                                     f"for {t_secs} seconds")
         except ClientConnectorError as e:
             exception = ConnectionRefusedError(
                 f"Cannot connect to host {e.host}:{e.port} ssl:{e.ssl if e.ssl is not None else 'default'}")

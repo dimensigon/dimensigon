@@ -3,7 +3,9 @@ import functools
 import ipaddress
 import json
 import logging
+import os
 import socket
+import threading
 import time
 import typing as t
 
@@ -118,7 +120,8 @@ def _proxy_request(request: 'flask.Request', destination: Server, verify=False) 
 
     kwargs['cookies'] = cookies
 
-    return requests.request(request.method, url, verify=verify, timeout=(5, defaults.TIMEOUT_REQUEST), **kwargs)
+    connect_timeout = float(os.environ.get('DM_PROXY_CONNECT_TIMEOUT', defaults.PROXY_CONNECT_TIMEOUT))
+    return requests.request(request.method, url, verify=verify, timeout=(connect_timeout, defaults.TIMEOUT_REQUEST), **kwargs)
 
 
 def set_source():
@@ -355,6 +358,9 @@ def validate_schema(schema_name=None, **methods):
     return decorator
 
 
+_catalog_local_mutex = threading.RLock()
+
+
 def lock_catalog(f):
     @functools.wraps(f)
     def wrapper(*args, **kw):
@@ -371,12 +377,13 @@ def lock_catalog(f):
                         raise
                     return ret
 
-        with lock_scope(Scope.CATALOG, retries=5, delay=1):
-            try:
-                ret = f(*args, **kw)
-            except Exception as e:
-                db.session.rollback()
-                raise
+        with _catalog_local_mutex:
+            with lock_scope(Scope.CATALOG):
+                try:
+                    ret = f(*args, **kw)
+                except Exception as e:
+                    db.session.rollback()
+                    raise
         return ret
 
     return wrapper

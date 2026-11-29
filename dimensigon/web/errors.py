@@ -351,13 +351,35 @@ class LockError(LockerError):
     @property
     def status_code(self):
         codes = set([r.code for r in self.responses])
-        if len(codes) == 1:
+        if len(codes) == 1 and None not in codes:
             return codes.pop()
         else:
             if any(map(lambda c: c is None or c >= 500, list(codes))):
                 return 500
             else:
                 return super().status_code
+
+
+class QuorumNotReached(LockerError):
+    status_code = 503
+
+    def __init__(self, scope: 'Scope', granted: int, required: int, total: int,
+                 responses: t.Optional[t.List['Response']] = None):
+        super().__init__(scope)
+        self.granted = granted
+        self.required = required
+        self.total = total
+        self.responses = responses or []
+
+    def _format_error_msg(self) -> str:
+        return (f"Quorum not reached on scope {self.scope.name} "
+                f"({self.granted}/{self.total} granted, {self.required} required)")
+
+    @property
+    def payload(self) -> t.Optional[dict]:
+        p = super().payload
+        p.update(granted=self.granted, required=self.required, total=self.total)
+        return p
 
 
 ########################

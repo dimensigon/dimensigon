@@ -33,10 +33,10 @@ DEFAULT_DB_FILE = "dimensigon.db"
 # Dimensigon Defaults
 MAX_TIME_WAITING_SERVERS = 1800  # max time waiting for servers to be created
 JOIN_TOKEN_EXPIRE_TIME = 15  # join token expire time in minutes
-ROUTE_REFRESH_PERIOD = 300  # route table refresh process
-ROUTE_SEND_PERIOD = 10  # send changed routes every ROUTE_SEND_PERIOD seconds
-CATALOG_REFRESH_PERIOD = 300  # catalog table refresh process
-ZOMBIE_NODE = CATALOG_REFRESH_PERIOD * 2  # a node is considered zombie if we do not get a keepalive after ZOMBIE_NODE
+ROUTE_REFRESH_PERIOD = int(os.environ.get('DM_ROUTE_REFRESH_PERIOD', 300))  # route table refresh process
+ROUTE_SEND_PERIOD = int(os.environ.get('DM_ROUTE_SEND_PERIOD', 10))  # send changed routes every ROUTE_SEND_PERIOD seconds
+CATALOG_REFRESH_PERIOD = int(os.environ.get('DM_CATALOG_REFRESH_PERIOD', 60))  # catalog table refresh process
+ZOMBIE_NODE = max(600, CATALOG_REFRESH_PERIOD * 2)  # a node is considered zombie if we do not get a keepalive after ZOMBIE_NODE
 CLUSTER_SEND_PERIOD = 10  # send cluster changes every CLUSTER_SEND_PERIOD seconds
 FILE_SYNC_PERIOD = 5  # sync files every FILE_SYNC_PERIOD seconds
 
@@ -45,10 +45,11 @@ ADULT_NODES = dt.timedelta(hours=24)  # age of a node to be selectable for the q
 MAJORITY = 0.51  # ratio of servers to be selectable from selectable population in order to perform a lock
 
 TIMEOUT_REQUEST = 60
+PROXY_CONNECT_TIMEOUT = float(os.environ.get('DM_PROXY_CONNECT_TIMEOUT', 5))
 TIMEOUT_PREVENTING_LOCK = 60  # max time in seconds locker will be in PREVENTING_LOCK before returning to UNLOCK
 TIMEOUT_COMMAND = 20  # max time waiting for a command execution
 TIMEOUT_REMOTE_COMMAND = 2*60*60  # max time waiting for a command execution
-TIMEOUT_LOCK_REQUEST = 60  # timeout on lock/unlock/prevent_lock HTTP request
+TIMEOUT_LOCK_REQUEST = float(os.environ.get('DM_LOCK_TIMEOUT', 3))  # timeout on lock/unlock/prevent_lock HTTP request
 
 CHUNK_SIZE = 2  # in MB
 MAX_SENDERS = 4

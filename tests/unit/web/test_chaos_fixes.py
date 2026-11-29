@@ -299,3 +299,140 @@ class TestV302Fixes:
                 data = resp.get_json()
                 assert data == {"status": "ok", "cluster": {"alive": ["dm-master"]}}
                 assert "enveloped_data" not in data
+
+
+class TestV303Fixes:
+    """Regression tests for v3.0.3 quorum lock, fast minority failure, contention retry, and proxy timeout."""
+
+    def test_majority_quorum_3_of_5_succeeds_fast_when_2_blackholed(self):
+        import time as _time
+        from dimensigon.domain.entities.locker import Scope
+        from dimensigon.use_cases.lock import lock_scope
+        from dimensigon.web.network import Response as NetResponse
+
+        peers = [_FakeServer(id=f"srv-{i}", name=f"node-{i}") for i in range(5)]
+        peers[0]._me = True
+        for p in peers[1:]:
+            p._me = False
+        blackholed = {peers[3], peers[4]}
+        locked_calls = []
+        unlocked_calls = []
+
+        async def fake_async_post(server, endpoint, **kwargs):
+            if endpoint == "api_1_0.locker_prevent":
+                if server in blackholed:
+                    await asyncio.sleep(10)  # simulate nft drop blackhole
+                    return NetResponse(exception=TimeoutError("dropped"), server=server)
+                await asyncio.sleep(0.01)
+                return NetResponse(msg={"CATALOG": "PREVENTING"}, code=200, server=server)
+            elif endpoint == "api_1_0.locker_lock":
+                locked_calls.append(server)
+                return NetResponse(msg={"CATALOG": "LOCKED"}, code=200, server=server)
+            elif endpoint == "api_1_0.locker_unlock":
+                unlocked_calls.append(server)
+                return NetResponse(msg={"CATALOG": "UNLOCKED"}, code=200, server=server)
+
+        with patch("dimensigon.use_cases.lock.locker_scope_enabled", return_value=True), \
+             patch("dimensigon.use_cases.lock.get_servers_from_scope", return_value=peers), \
+             patch("dimensigon.use_cases.lock.Catalog.max_catalog", return_value="20261129.200000.000000+0000"), \
+             patch("dimensigon.use_cases.lock._make_auth", return_value=None), \
+             patch("dimensigon.use_cases.lock.async_post", side_effect=fake_async_post), \
+             patch.dict("os.environ", {"DM_LOCK_GRACE_TIMEOUT": "0.05", "DM_LOCK_TIMEOUT": "0.5"}):
+            t0 = _time.monotonic()
+            with lock_scope(Scope.CATALOG) as applicant:
+                assert len(applicant) == 5
+            elapsed = _time.monotonic() - t0
+
+        # Majority write completes well under 2 seconds (never waits 10s for blackholed nodes)
+        assert elapsed < 1.0, f"Majority lock took {elapsed:.2f}s (expected < 1.0s)"
+        assert set(locked_calls) == {peers[0], peers[1], peers[2]}
+        assert set(unlocked_calls) == {peers[0], peers[1], peers[2]}
+
+    def test_minority_quorum_2_of_5_fails_fast_with_503_quorum_not_reached(self):
+        import time as _time
+        from dimensigon.domain.entities.locker import Scope
+        from dimensigon.use_cases.lock import lock_scope
+        from dimensigon.web import errors
+        from dimensigon.web.network import Response as NetResponse
+
+        peers = [_FakeServer(id=f"srv-{i}", name=f"node-{i}") for i in range(5)]
+        majority_partition = {peers[2], peers[3], peers[4]}
+        unlocked_calls = []
+
+        async def fake_async_post(server, endpoint, **kwargs):
+            if endpoint == "api_1_0.locker_prevent":
+                if server in majority_partition:
+                    await asyncio.sleep(0.15)
+                    return NetResponse(exception=TimeoutError("dropped"), server=server)
+                return NetResponse(msg={"CATALOG": "PREVENTING"}, code=200, server=server)
+            elif endpoint == "api_1_0.locker_unlock":
+                unlocked_calls.append(server)
+                return NetResponse(msg={"CATALOG": "UNLOCKED"}, code=200, server=server)
+
+        with patch("dimensigon.use_cases.lock.locker_scope_enabled", return_value=True), \
+             patch("dimensigon.use_cases.lock.get_servers_from_scope", return_value=peers), \
+             patch("dimensigon.use_cases.lock.Catalog.max_catalog", return_value="20261129.200000.000000+0000"), \
+             patch("dimensigon.use_cases.lock._make_auth", return_value=None), \
+             patch("dimensigon.use_cases.lock.async_post", side_effect=fake_async_post), \
+             patch.dict("os.environ", {"DM_LOCK_TIMEOUT": "0.2"}):
+            t0 = _time.monotonic()
+            with pytest.raises(errors.QuorumNotReached) as exc_info:
+                with lock_scope(Scope.CATALOG):
+                    pass
+            elapsed = _time.monotonic() - t0
+
+        err = exc_info.value
+        assert err.status_code == 503
+        assert err.granted == 2
+        assert err.required == 3
+        assert err.total == 5
+        assert elapsed < 1.0
+        # Local 2 peers must be cleanly unlocked immediately (no retries on unreachable quorum)
+        assert set(unlocked_calls) == {peers[0], peers[1]}
+
+    def test_contention_409_retries_and_succeeds(self):
+        from dimensigon.domain.entities.locker import Scope
+        from dimensigon.use_cases.lock import lock_scope
+        from dimensigon.web.network import Response as NetResponse
+
+        peers = [_FakeServer(id=f"srv-{i}", name=f"node-{i}") for i in range(3)]
+        for p in peers:
+            p._me = False
+        attempt_counter = {"n": 0}
+
+        async def fake_async_post(server, endpoint, **kwargs):
+            if endpoint == "api_1_0.locker_prevent":
+                if server is peers[1] and attempt_counter["n"] == 0:
+                    attempt_counter["n"] += 1
+                    return NetResponse(msg={"error": {"type": "StatusLockerError"}}, code=409, server=server)
+                if server is peers[2] and attempt_counter["n"] <= 1:
+                    return NetResponse(msg={"error": {"type": "StatusLockerError"}}, code=409, server=server)
+                return NetResponse(msg={"CATALOG": "PREVENTING"}, code=200, server=server)
+            elif endpoint in ("api_1_0.locker_lock", "api_1_0.locker_unlock"):
+                return NetResponse(msg={"CATALOG": "OK"}, code=200, server=server)
+
+        with patch("dimensigon.use_cases.lock.locker_scope_enabled", return_value=True), \
+             patch("dimensigon.use_cases.lock.get_servers_from_scope", return_value=peers), \
+             patch("dimensigon.use_cases.lock.Catalog.max_catalog", return_value="20261129.200000.000000+0000"), \
+             patch("dimensigon.use_cases.lock._make_auth", return_value=None), \
+             patch("dimensigon.use_cases.lock.async_post", side_effect=fake_async_post), \
+             patch("dimensigon.use_cases.lock.time.sleep"):
+            with lock_scope(Scope.CATALOG) as applicant:
+                assert len(applicant) == 3
+
+        assert attempt_counter["n"] == 1
+
+    def test_dm_proxy_connect_timeout_env_override(self):
+        app = Flask(__name__)
+        local_srv = SimpleNamespace(id="local-id", name="dm-master")
+        dest_srv = MagicMock()
+        dest_srv.url.return_value = "https://10.42.55.12:20194"
+
+        with app.test_request_context("/ping", method="POST", json={}):
+            g.server = local_srv
+            with patch.dict("os.environ", {"DM_PROXY_CONNECT_TIMEOUT": "2.5"}), \
+                 patch("dimensigon.web.decorators.requests.request") as mock_req:
+                from flask import request as flask_request
+                _proxy_request(flask_request, dest_srv)
+                _, kwargs = mock_req.call_args
+                assert kwargs["timeout"] == (2.5, defaults.TIMEOUT_REQUEST)
