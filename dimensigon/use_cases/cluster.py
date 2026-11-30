@@ -138,9 +138,12 @@ class ClusterManager(Worker):
 
         self._buffer: t.Dict[Id, _Entry] = {}  # data to be sent
         self.send_interval = send_interval  # delay in seconds between data change and sending data to other nodes
+        self.heartbeat_interval = defaults.HEARTBEAT_PERIOD
+        self._missed_beats: t.Dict[Id, int] = {}
         self._lock = threading.Lock()  # lock used for consistency with Timer threads
         self._change_buffer_lock = threading.RLock()
         self._timer = None
+        self._heartbeat_timer: t.Optional[threading.Timer] = None
 
     def startup(self):
         self._route_initiated = threading.Event()
@@ -148,8 +151,12 @@ class ClusterManager(Worker):
         self.dispatcher.listen('Listening', lambda x: self._notify_cluster_in())
         self._loop = asyncio.new_event_loop()
         asyncio.set_event_loop(self._loop)
+        if self.heartbeat_interval and self.heartbeat_interval > 0:
+            self._schedule_heartbeat()
 
     def shutdown(self):
+        if getattr(self, '_heartbeat_timer', None):
+            self._heartbeat_timer.cancel()
         self._notify_cluster_out()
         self.queue.close()
         self.queue.join_thread()
@@ -157,6 +164,104 @@ class ClusterManager(Worker):
             t.cancel()
         if self._timer:
             self._timer.cancel()
+
+    def _schedule_heartbeat(self):
+        if self.shutdown_event.is_set():
+            return
+        th = threading.Timer(interval=self.heartbeat_interval, function=self._run_heartbeat_tick)
+        th.daemon = True
+        self._heartbeat_timer = th
+        th.start()
+
+    def _run_heartbeat_tick(self):
+        if self.shutdown_event.is_set():
+            return
+        try:
+            if getattr(self, '_route_initiated', None) and self._route_initiated.is_set():
+                asyncio.run(self._async_heartbeat_neighbours())
+        except Exception as exc:
+            self.logger.debug(f"Heartbeat tick error: {format_exception(exc)}")
+        finally:
+            if not self.shutdown_event.is_set():
+                self._schedule_heartbeat()
+
+    async def _async_heartbeat_neighbours(self):
+        import aiohttp
+        import time as _time
+        from dimensigon.network.low_level import record_rtt_sample
+        from dimensigon.domain.entities.route import ensure_route_columns
+
+        ensure_route_columns(self.dm.engine)
+        session = self.Session()
+        try:
+            neighbours = Server.get_neighbours(session=session)
+            if not neighbours:
+                return
+            try:
+                scheme = 'http' if self.dm and 'keyfile' not in self.dm.config.http_conf else 'https'
+            except Exception:
+                scheme = 'https'
+
+            targets = []
+            for nb in neighbours:
+                gate = nb.route.gate if nb.route else None
+                if gate is not None:
+                    host = gate.dns or str(gate.ip)
+                    targets.append((nb, host, int(gate.port), f"{scheme}://{host}:{gate.port}/health/beat"))
+
+            if not targets:
+                return
+
+            payload = {'server_id': str(self.dm.server_id)}
+            timeout = aiohttp.ClientTimeout(total=min(1.5, max(0.5, float(self.heartbeat_interval) * 0.4)))
+
+            async def _beat_one(http_sess, nb_id, host, port, url):
+                t0 = _time.perf_counter()
+                try:
+                    async with http_sess.post(url, json=payload, verify_ssl=False) as resp:
+                        if 200 <= resp.status < 300:
+                            rtt = record_rtt_sample(host, port, (_time.perf_counter() - t0) * 1000.0)
+                            return nb_id, True, rtt
+                except Exception:
+                    pass
+                return nb_id, False, None
+
+            async with aiohttp.ClientSession(timeout=timeout) as http_sess:
+                results = await asyncio.gather(
+                    *[_beat_one(http_sess, nb.id, host, port, url) for nb, host, port, url in targets]
+                )
+
+            now = get_now()
+            rtt_updated = False
+            dead_detected = False
+            nb_map = {nb.id: nb for nb, _, _, _ in targets}
+            for nb_id, ok, rtt_ms in results:
+                nb = nb_map[nb_id]
+                if ok:
+                    self._missed_beats[nb_id] = 0
+                    self.put(nb_id, now, death=False, block=False)
+                    if nb.route is not None and rtt_ms is not None:
+                        nb.route.rtt_ms = rtt_ms
+                        rtt_updated = True
+                else:
+                    misses = self._missed_beats.get(nb_id, 0) + 1
+                    self._missed_beats[nb_id] = misses
+                    if misses == defaults.HEARTBEAT_MISS_THRESHOLD:
+                        self.logger.warning(
+                            f"Neighbour {nb.name} missed {misses} consecutive 5s heartbeats; refreshing routes"
+                        )
+                        dead_detected = True
+
+            if rtt_updated:
+                session.commit()
+            if dead_detected and hasattr(self.dm, 'route_manager') and self.dm.route_manager:
+                self.dm.route_manager.refresh_table(
+                    discover_new_neighbours=False,
+                    check_current_neighbours=True,
+                    max_num_discovery=None,
+                )
+        finally:
+            session.close()
 
     def main_func(self, *args, **kwargs):
         item = self.queue.safe_get()

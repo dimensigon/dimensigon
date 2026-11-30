@@ -5,7 +5,7 @@ from sqlalchemy import select, func
 
 from dimensigon.domain.entities import ActionTemplate, ActionType
 from dimensigon.web import db
-from dimensigon.web.decorators import securizer, forward_or_dispatch, validate_schema, lock_catalog
+from dimensigon.web.decorators import securizer, forward_or_dispatch, validate_schema, lock_catalog, audit_log
 from dimensigon.web.helpers import filter_query, check_param_in_uri, get_or_raise
 from dimensigon.web.json_schemas import action_template_patch, action_template_post
 
@@ -24,6 +24,7 @@ class ActionTemplateList(Resource):
     @securizer
     @validate_schema(action_template_post)
     @lock_catalog
+    @audit_log('action_template.create', 'ActionTemplate')
     def post(self):
         json_data = request.get_json()
         if isinstance(json_data, dict):
@@ -58,6 +59,7 @@ class ActionTemplateResource(Resource):
     @forward_or_dispatch()
     @validate_schema(action_template_patch)
     @lock_catalog
+    @audit_log('action_template.update', 'ActionTemplate')
     def patch(self, action_template_id):
         at = get_or_raise(ActionTemplate, action_template_id)
         data = request.get_json()

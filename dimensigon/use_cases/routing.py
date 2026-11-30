@@ -2,6 +2,7 @@ import asyncio
 import datetime as dt
 import json
 import logging
+import os
 import random
 import threading
 import time
@@ -13,8 +14,8 @@ from sqlalchemy.orm import sessionmaker
 
 from dimensigon import defaults
 from dimensigon.domain.entities import Server, Route, Gate, Parameter
-from dimensigon.domain.entities.route import RouteContainer
-from dimensigon.network.low_level import check_host, async_check_host
+from dimensigon.domain.entities.route import RouteContainer, ensure_route_columns
+from dimensigon.network.low_level import check_host, async_check_host, get_last_rtt_ms
 from dimensigon.use_cases.mptools import Worker, MPQueue
 from dimensigon.use_cases.mptools_events import BaseEvent
 from dimensigon.utils.helpers import convert, is_iterable_not_string, format_exception, get_now
@@ -52,14 +53,19 @@ def check_gates(server, timeout=5, retries=1, delay=0.5) -> t.Union[RouteContain
     # check current gate
     if server.route and server.route.gate:
         gate = server.route.gate
-        if check_host(host=gate.dns or str(gate.ip), port=gate.port, retry=retries, delay=delay, timeout=timeout):
+        host = gate.dns or str(gate.ip)
+        if check_host(host=host, port=gate.port, retry=retries, delay=delay, timeout=timeout):
+            rtt = get_last_rtt_ms(host, gate.port)
+            if rtt is not None:
+                server.route.rtt_ms = rtt
             return server.route
 
     for gate in server.gates:
         if not server.route or gate != server.route.gate:
             if (gate.ip and not gate.ip.is_loopback) or (gate.dns and gate.dns != 'localhost'):
-                if check_host(host=gate.dns or str(gate.ip), port=gate.port, retry=retries, delay=1, timeout=timeout):
-                    return RouteContainer(None, gate, 0)
+                host = gate.dns or str(gate.ip)
+                if check_host(host=host, port=gate.port, retry=retries, delay=1, timeout=timeout):
+                    return RouteContainer(None, gate, 0, rtt_ms=get_last_rtt_ms(host, gate.port))
 
 
 async def async_check_gates(server, timeout=5, retries=1, delay=1) -> t.Union[RouteContainer, Route]:
@@ -80,17 +86,22 @@ async def async_check_gates(server, timeout=5, retries=1, delay=1) -> t.Union[Ro
     # check current gate
     if server.route and server.route.gate:
         gate = server.route.gate
-        if await async_check_host(host=gate.dns or str(gate.ip), port=gate.port, retry=retries + 1, delay=delay,
+        host = gate.dns or str(gate.ip)
+        if await async_check_host(host=host, port=gate.port, retry=retries + 1, delay=delay,
                                   timeout=timeout):
+            rtt = get_last_rtt_ms(host, gate.port)
+            if rtt is not None:
+                server.route.rtt_ms = rtt
             return server.route
 
     for gate in server.gates:
         if not server.route or gate != server.route.gate:
             if (gate.ip and not gate.ip.is_loopback) or (gate.dns and gate.dns != 'localhost'):
-                if await async_check_host(host=gate.dns or str(gate.ip), port=gate.port, retry=retries,
+                host = gate.dns or str(gate.ip)
+                if await async_check_host(host=host, port=gate.port, retry=retries,
                                           delay=1,
                                           timeout=timeout):
-                    return RouteContainer(None, gate, 0)
+                    return RouteContainer(None, gate, 0, rtt_ms=get_last_rtt_ms(host, gate.port))
 
 
 async def _async_set_current_neighbours(neighbours: t.List[Server] = None,
@@ -169,7 +180,7 @@ class RouteManager(Worker):
         self._timer = threading.Timer(interval=self.refresh_interval, function=refresh)
         self._timer.start()
         self._warmup_timers = []
-        for delay in (20, 45):
+        for delay in (10, 22, 40):
             if delay < self.refresh_interval:
                 wt = threading.Timer(interval=delay, function=warmup_refresh)
                 wt.daemon = True
@@ -259,6 +270,7 @@ class RouteManager(Worker):
     ##############################
     # INNER methods & attributes #
     def _create_session(self):
+        ensure_route_columns(self.dm.engine)
         self.Session = sessionmaker(bind=self.dm.engine, autoflush=False)
         return self.Session()
 
@@ -283,6 +295,11 @@ class RouteManager(Worker):
             if resp.code == 200:
                 server_id = resp.msg.get('server_id', None) or resp.msg.get('server').get('id')
                 likely_proxy_server_entity = self.session.get(Server, server_id)
+                proxy_hop_rtt = (
+                    getattr(likely_proxy_server_entity.route, 'rtt_ms', None)
+                    if likely_proxy_server_entity and likely_proxy_server_entity.route
+                    else None
+                )
                 for route_json in resp.msg['route_list']:
                     route_json = convert(route_json)
                     if route_json.destination_id != self.server.id \
@@ -294,14 +311,22 @@ class RouteManager(Worker):
                             route_json.cost += 1
                             route_json.proxy_server_id = likely_proxy_server_entity.id
                             route_json.gate_id = None
+                            remote_rtt = route_json.get('rtt_ms', None) if hasattr(route_json, 'get') else None
+                            total_rtt = (
+                                round((proxy_hop_rtt or 0.0) + (remote_rtt or 0.0), 3)
+                                if (proxy_hop_rtt is not None or remote_rtt is not None)
+                                else None
+                            )
                             temp_table_routes[route_json.destination_id].append(
-                                RouteContainer(likely_proxy_server_entity.id, None, route_json.cost))
+                                RouteContainer(likely_proxy_server_entity.id, None, route_json.cost, rtt_ms=total_rtt))
                         elif route_json.cost is None:
                             # remove a routing if gateway cannot reach the destination
                             temp_table_routes[route_json.destination_id].append(
                                 RouteContainer(route_json.proxy_server_id, None, None))
             else:
                 self.logger.error(f"Error while connecting with {s}. Error: {resp}")
+
+        metric = os.environ.get('DM_ROUTING_METRIC', defaults.ROUTING_METRIC).lower()
 
         # Select new routes based on neighbour routes
         neighbour_ids = [s.id for s in Server.get_neighbours(session=self.session)]
@@ -313,16 +338,44 @@ class RouteManager(Worker):
                     continue
                 else:
                     route = Route(destination=server)
-            temp_table_routes[destination_id].sort(key=lambda x: x.cost or MAX_COST)
+            if metric == 'latency':
+                temp_table_routes[destination_id].sort(
+                    key=lambda x: (
+                        MAX_COST * 100.0 if x.cost is None else (x.rtt_ms if x.rtt_ms is not None else x.cost * 100.0),
+                        x.cost or MAX_COST,
+                    )
+                )
+            else:
+                temp_table_routes[destination_id].sort(
+                    key=lambda x: (x.cost or MAX_COST, x.rtt_ms if x.rtt_ms is not None else float('inf'))
+                )
             if len(temp_table_routes[destination_id]) > 0:
                 min_route = temp_table_routes[destination_id][0]
                 proxy_server: Server = self.session.get(Server, min_route.proxy_server)
                 cost = min_route.cost
                 if route.proxy_server != proxy_server or route.cost != cost:
-                    rc = RouteContainer(proxy_server, None, cost)
+                    rc = RouteContainer(proxy_server, None, cost, rtt_ms=min_route.rtt_ms)
                     route.set_route(rc)
                     changed_routes[route.destination] = rc
                     self.session.add(route)
+                elif min_route.rtt_ms is not None:
+                    route.rtt_ms = min_route.rtt_ms
+
+                # Populate secondary backup proxy route for <500ms reactive failover
+                backup_cand = None
+                if cost is not None:
+                    for alt in temp_table_routes[destination_id][1:]:
+                        if alt.cost is not None and alt.proxy_server and alt.proxy_server != min_route.proxy_server:
+                            backup_cand = alt
+                            break
+                if backup_cand is not None:
+                    route.backup_proxy_server = self.session.get(Server, backup_cand.proxy_server)
+                    route.backup_gate = None
+                    route.backup_cost = backup_cand.cost
+                else:
+                    route.backup_proxy_server = None
+                    route.backup_gate = None
+                    route.backup_cost = None
 
         data = {}
         for server, temp_route in changed_routes.items():
@@ -510,9 +563,26 @@ class RouteManager(Worker):
                                 changed_routes.update({target_server: rc})
                             elif new_route.get('cost') + 1 < target_server.route.cost:
                                 # if new route has less cost than actual route, take it as my new route
+                                prev_proxy = target_server.route.proxy_server
+                                prev_cost = target_server.route.cost
                                 rc = RouteContainer(likely_proxy_server, None, new_route.get('cost') + 1)
                                 target_server.set_route(rc)
+                                if prev_proxy and prev_proxy != likely_proxy_server:
+                                    target_server.route.backup_proxy_server = prev_proxy
+                                    target_server.route.backup_cost = prev_cost
                                 changed_routes.update({target_server: rc})
+                            elif (
+                                likely_proxy_server != target_server.route.proxy_server
+                                and likely_proxy_server != target_server
+                                and new_route.get('cost') is not None
+                            ):
+                                cand_cost = new_route.get('cost') + 1
+                                if (
+                                    target_server.route.backup_proxy_server is None
+                                    or cand_cost < (target_server.route.backup_cost or MAX_COST)
+                                ):
+                                    target_server.route.backup_proxy_server = likely_proxy_server
+                                    target_server.route.backup_cost = cand_cost
                         else:
                             # me does not reaches target_server
                             # if new route reaches the destination take it as a new one

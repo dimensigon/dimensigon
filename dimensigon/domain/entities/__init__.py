@@ -29,13 +29,14 @@ from .software import Software, SoftwareServerAssociation
 from .step import Step
 from .transfer import Transfer, Status as TransferStatus
 from .user import User
-from .vault import Vault
+from .vault import Vault, VaultVersion, VaultRotationPolicy
 from .webhook import Webhook, WebhookLog
 from .schedule import Schedule
 from .orch_version import OrchestrationVersion
 from .template import OrchTemplate
 from .training_candidate import TrainingCandidate
 from .federation import Peer, FederationLink
+from .audit import AuditEntry
 # Billing (Phase 2 — Stripe). Imported here only so the License /
 # ProcessedStripeEvent tables register with db.Model.metadata and are picked up
 # by create_all. This import is pure SQLAlchemy declarations — it does NOT pull
@@ -74,6 +75,8 @@ __all__ = [
     "TransferStatus",
     "User",
     "Vault",
+    "VaultVersion",
+    "VaultRotationPolicy",
     "Webhook",
     "WebhookLog",
     "Schedule",
@@ -82,6 +85,7 @@ __all__ = [
     "TrainingCandidate",
     "Peer",
     "FederationLink",
+    "AuditEntry",
     "License",
     "ProcessedStripeEvent",
 ]

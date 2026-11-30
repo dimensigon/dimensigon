@@ -276,7 +276,15 @@ def prepare_request(server: t.Union[Server, str], view_or_url, view_data, kwargs
                 pass
 
     if 'json' in kwargs and kwargs['json'] and securizer:
-        kwargs['json'] = pack_msg(kwargs['json'])
+        mode = __ca.config.get('SECURIZER_MODE', 'auto')
+        if mode == 'never':
+            pass
+        elif mode == 'auto' and isinstance(server, Server) and view_or_url != 'api_1_0.join':
+            # Intra-dimension peers already communicate over HTTPS/TLS and skip
+            # securizer on receipt in 'auto' mode; avoid redundant RSA enveloping.
+            pass
+        else:
+            kwargs['json'] = pack_msg(kwargs['json'])
 
     return url
 

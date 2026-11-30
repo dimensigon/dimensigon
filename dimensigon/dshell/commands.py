@@ -635,7 +635,52 @@ def vault_delete(variable, scope='global'):
     dprint(resp)
 
 
+def vault_history(variable, scope='global'):
+    resp = ntwrk.get('api_1_0.vault_versions', dict(name=variable, scope=scope))
+    dprint(resp)
+
+
+def vault_rollback(variable, version, scope='global'):
+    resp = ntwrk.post('api_1_0.vault_rollback', dict(name=variable, scope=scope, version_number=version), json={})
+    dprint(resp)
+
+
+def vault_rotate(variable, scope='global', length=32):
+    resp = ntwrk.post('api_1_0.vault_rotate_now', dict(name=variable, scope=scope), json={'secret_length': length})
+    dprint(resp)
+
+
+def audit_list(action=None, user=None, limit=50, node=None):
+    view_data = {'limit': limit}
+    if action:
+        view_data['action'] = action
+    if user:
+        view_data['user'] = user
+    headers = {'D-Destination': normalize2id(node)} if node else None
+    resp = ntwrk.get('api_1_0.api_audit_list', view_data=view_data, headers=headers)
+    dprint(resp)
+
+
+def audit_verify(node=None):
+    headers = {'D-Destination': normalize2id(node)} if node else None
+    resp = ntwrk.get('api_1_0.api_audit_verify', headers=headers)
+    dprint(resp)
+
+
 nested_dict = {
+    'audit': {
+        'list': [
+            {'argument': '--action'},
+            {'argument': '--user'},
+            {'argument': '--limit', 'type': int, 'default': 50},
+            {'argument': '--node', 'completer': server_name_completer},
+            audit_list,
+        ],
+        'verify': [
+            {'argument': '--node', 'completer': server_name_completer},
+            audit_verify,
+        ],
+    },
     'action': {
         'list': [{'argument': '--version', 'action': 'store', 'type': int,
                   'completer': action_ver_completer},
@@ -896,8 +941,18 @@ nested_dict = {
         'delete': [{'argument': 'variable'},
                    {'argument': ['--scope', '-s'], 'default': 'global',
                     'help': "scope to filter. If not set, 'global' will be used"},
-                   vault_delete]
-
+                   vault_delete],
+        'history': [{'argument': 'variable'},
+                    {'argument': ['--scope', '-s'], 'default': 'global'},
+                    vault_history],
+        'rollback': [{'argument': 'variable'},
+                     {'argument': 'version', 'type': int},
+                     {'argument': ['--scope', '-s'], 'default': 'global'},
+                     vault_rollback],
+        'rotate': [{'argument': 'variable'},
+                   {'argument': ['--scope', '-s'], 'default': 'global'},
+                   {'argument': '--length', 'type': int, 'default': 32},
+                   vault_rotate],
     }
 
 }

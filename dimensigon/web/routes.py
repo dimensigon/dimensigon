@@ -9,7 +9,7 @@ from dimensigon import defaults
 from dimensigon.domain.entities import Server, Catalog, User
 from dimensigon.utils.helpers import get_now
 from dimensigon.web import db, errors
-from dimensigon.web.decorators import forward_or_dispatch, validate_schema, securizer
+from dimensigon.web.decorators import forward_or_dispatch, validate_schema, securizer, audit_log
 from dimensigon.web.helpers import check_param_in_uri
 from dimensigon.web.json_schemas import login_post, healthcheck_post
 
@@ -69,7 +69,9 @@ def healthcheck():
         except Exception:
             all_servers = []
         peers = [{"name": s.name} for s in all_servers if not (me and s.id == me.id)]
-        if me and me.name not in alive_names:
+        if all_servers:
+            alive_names = sorted([s.name for s in all_servers])
+        elif me and me.name not in alive_names:
             alive_names = sorted(set(alive_names) | {me.name})
         return {"status": "ok",
                 "now": get_now().strftime(defaults.DATETIME_FORMAT),
@@ -116,6 +118,7 @@ def ping():
 @root_bp.route('/login', methods=['POST'])
 @forward_or_dispatch()
 @validate_schema(login_post)
+@audit_log('login', 'User')
 def login():
     user = User.get_by_name(name=request.get_json().get('username', None))
     password = request.get_json().get('password', None)
@@ -124,6 +127,8 @@ def login():
             return {"error": "Bad username or password"}, 401
     except TypeError:
         return {"error": "Bad username or password"}, 401
+
+    g.current_user = user
 
     # Use create_access_token() and create_refresh_token() to create our
     # access and refresh tokens

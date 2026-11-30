@@ -9,6 +9,7 @@ import logging
 import threading
 import time
 import typing as t
+from dimensigon.web.shared_state import delete, get_value, publish, set_value, subscribe
 
 _LOGGER = logging.getLogger('dm.ws')
 
@@ -66,8 +67,15 @@ class ConnectionManager:
                     del self._connections[execution_id]
                     _LOGGER.debug(f"No more viewers for execution {execution_id}")
 
-    def broadcast(self, event: ExecutionEvent):
+    def broadcast(self, event: ExecutionEvent, replicate: bool = True):
         """Send an event to all viewers of an execution."""
+        if replicate:
+            publish("dm:execution-events", {
+                "event_type": event.event_type,
+                "execution_id": event.execution_id,
+                "data": event.data,
+                "timestamp": event.timestamp,
+            })
         with self._lock:
             connections = self._connections.get(event.execution_id, set()).copy()
 
@@ -100,6 +108,10 @@ class ConnectionManager:
 
 # Global connection manager instance
 ws_manager = ConnectionManager()
+subscribe("dm:execution-events", lambda payload: ws_manager.broadcast(
+    ExecutionEvent(payload["event_type"], payload["execution_id"], payload.get("data", {})),
+    replicate=False,
+))
 
 # Cancellation flags: execution_id -> True
 _cancel_flags: t.Dict[str, bool] = {}
@@ -108,6 +120,7 @@ _cancel_lock = threading.Lock()
 
 def request_cancel(execution_id: str):
     """Set cancellation flag for an execution."""
+    set_value(f"dm:cancel:{execution_id}", "1", 3600)
     with _cancel_lock:
         _cancel_flags[execution_id] = True
     ws_manager.broadcast(ExecutionEvent(
@@ -118,12 +131,15 @@ def request_cancel(execution_id: str):
 
 
 def is_cancelled(execution_id: str) -> bool:
+    if get_value(f"dm:cancel:{execution_id}") is not None:
+        return True
     """Check if an execution has been cancelled."""
     with _cancel_lock:
         return _cancel_flags.get(execution_id, False)
 
 
 def clear_cancel(execution_id: str):
+    delete(f"dm:cancel:{execution_id}")
     """Clear cancellation flag after execution ends."""
     with _cancel_lock:
         _cancel_flags.pop(execution_id, None)

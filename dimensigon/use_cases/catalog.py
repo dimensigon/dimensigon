@@ -123,9 +123,9 @@ class CatalogManager(mpt.TimerWorker):
         self._server = None
 
     def _main_loop(self):
-        # Run two early warmup checks (at ~15s and ~35s) after boot so newly joined
-        # workers pull sibling Server/Gate catalog rows within ~30-45s of mesh start.
-        warmup_delays = [min(15, self.INTERVAL_SECS), min(20, self.INTERVAL_SECS)]
+        # Run early warmup checks (at ~8s and ~20s) after boot so newly joined
+        # workers pull sibling Server/Gate catalog rows within ~20-30s of mesh start.
+        warmup_delays = [min(8, self.INTERVAL_SECS), min(12, self.INTERVAL_SECS)]
         self.next_time = time.time() + warmup_delays.pop(0)
         while not self.shutdown_event.is_set():
             sleep_secs = mpt._sleep_secs(self.MAX_SLEEP_SECS, self.next_time)

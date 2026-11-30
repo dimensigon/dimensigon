@@ -110,6 +110,50 @@ class SchedulerService:
             if due:
                 db.session.commit()
 
+            # Process due scheduled Vault secret rotations
+            try:
+                self._tick_vault_rotations(now)
+            except Exception:
+                _LOGGER.exception('SchedulerService vault rotation tick error')
+
+    def _tick_vault_rotations(self, now):
+        from sqlalchemy import select
+        from dimensigon.domain.entities import Scope, Vault
+        from dimensigon.domain.entities.vault import (
+            VaultRotationPolicy,
+            ensure_vault_auxiliary_tables,
+            generate_rotated_secret,
+            record_vault_version,
+        )
+        from dimensigon.use_cases.lock import lock_scope
+        from dimensigon.web import db
+
+        ensure_vault_auxiliary_tables(db.engine)
+        due_policies = db.session.execute(
+            select(VaultRotationPolicy).where(
+                VaultRotationPolicy.enabled == True,  # noqa: E712
+                VaultRotationPolicy.next_rotation_at <= now,
+            )
+        ).scalars().all()
+
+        for pol in due_policies:
+            pol.last_rotated_at = now
+            pol.next_rotation_at = compute_next_run(pol.cron_expr, after=now)
+            try:
+                with lock_scope(Scope.CATALOG, identity=pol.user_id):
+                    v = db.session.get(Vault, (pol.user_id, pol.scope, pol.name))
+                    if v is not None and not v.deleted:
+                        new_val = generate_rotated_secret(pol.secret_length)
+                        v.value = new_val
+                        record_vault_version(pol.user_id, pol.scope, pol.name, new_val, author='scheduler:rotation')
+                        db.session.commit()
+                        _LOGGER.info('Rotated vault secret %s/%s for user %s', pol.scope, pol.name, pol.user_id)
+            except Exception:
+                db.session.rollback()
+                _LOGGER.exception('Failed rotating vault secret %s/%s', pol.scope, pol.name)
+        if due_policies:
+            db.session.commit()
+
     def _launch(self, schedule):
         """Launch the orchestration referenced by ``schedule``.
 

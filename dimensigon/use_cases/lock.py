@@ -2,6 +2,7 @@ import asyncio
 import logging
 import os
 import random
+import threading
 import time
 import typing as t
 from contextlib import contextmanager
@@ -51,64 +52,68 @@ async def request_locker(servers: t.Union[Server, t.List[Server]], action, scope
 
     req_timeout = timeout if timeout is not None else defaults.TIMEOUT_LOCK_REQUEST
 
-    if quorum_size is None:
-        tasks = [create_task(async_post(server, 'api_1_0.locker_' + action,
-                                        json=payload,
-                                        auth=auth,
-                                        timeout=req_timeout)) for server in it]
-        return [await t_item for t_item in tasks]
+    import aiohttp
+    async with aiohttp.ClientSession() as shared_session:
+        if quorum_size is None:
+            tasks = [create_task(async_post(server, 'api_1_0.locker_' + action,
+                                            session=shared_session,
+                                            json=payload,
+                                            auth=auth,
+                                            timeout=req_timeout)) for server in it]
+            return [await t_item for t_item in tasks]
 
-    # Quorum-bounded request: once >= quorum_size peers grant (200/210), allow a
-    # brief grace window for remaining fast peers, then cancel blackholed stragglers.
-    if grace_timeout is None:
-        grace_timeout = float(os.environ.get('DM_LOCK_GRACE_TIMEOUT', 0.25))
+        # Quorum-bounded request: once >= quorum_size peers grant (200/210), allow a
+        # brief grace window for remaining fast peers, then cancel blackholed stragglers.
+        if grace_timeout is None:
+            grace_timeout = float(os.environ.get('DM_LOCK_GRACE_TIMEOUT', 0.25))
 
-    task_to_idx = {}
-    results: t.List[t.Optional[Response]] = [None] * len(it)
-    for idx, server in enumerate(it):
-        tsk = create_task(async_post(server, 'api_1_0.locker_' + action,
-                                     json=payload,
-                                     auth=auth,
-                                     timeout=req_timeout))
-        task_to_idx[tsk] = idx
+        task_to_idx = {}
+        results: t.List[t.Optional[Response]] = [None] * len(it)
+        for idx, server in enumerate(it):
+            tsk = create_task(async_post(server, 'api_1_0.locker_' + action,
+                                         session=shared_session,
+                                         json=payload,
+                                         auth=auth,
+                                         timeout=req_timeout))
+            task_to_idx[tsk] = idx
 
-    pending = set(task_to_idx.keys())
-    ok_count = 0
+        pending = set(task_to_idx.keys())
+        ok_count = 0
 
-    while pending:
-        done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
-        for d in done:
-            idx = task_to_idx[d]
-            try:
-                resp = d.result()
-            except Exception as exc:
-                resp = Response(exception=exc, server=it[idx])
-            results[idx] = resp
-            if getattr(resp, 'code', None) in (200, 210):
-                ok_count += 1
-
-        if ok_count >= quorum_size and pending:
-            done_grace, pending = await asyncio.wait(pending, timeout=grace_timeout)
-            for d in done_grace:
+        while pending:
+            done, pending = await asyncio.wait(pending, return_when=asyncio.FIRST_COMPLETED)
+            for d in done:
                 idx = task_to_idx[d]
                 try:
                     resp = d.result()
                 except Exception as exc:
                     resp = Response(exception=exc, server=it[idx])
                 results[idx] = resp
-            for p in pending:
-                idx = task_to_idx[p]
-                p.cancel()
-                results[idx] = Response(
-                    exception=TimeoutError("Peer skipped after strict majority quorum reached"),
-                    server=it[idx],
-                )
-            if pending:
-                await asyncio.gather(*pending, return_exceptions=True)
-            pending = set()
-            break
+                if getattr(resp, 'code', None) in (200, 210):
+                    ok_count += 1
 
-    return [r for r in results if r is not None]
+            if ok_count >= quorum_size and pending:
+                done_grace, pending = await asyncio.wait(pending, timeout=grace_timeout)
+                for d in done_grace:
+                    idx = task_to_idx[d]
+                    try:
+                        resp = d.result()
+                    except Exception as exc:
+                        resp = Response(exception=exc, server=it[idx])
+                    results[idx] = resp
+                for p in pending:
+                    idx = task_to_idx[p]
+                    p.cancel()
+                    results[idx] = Response(
+                        exception=TimeoutError("Peer skipped after strict majority quorum reached"),
+                        server=it[idx],
+                    )
+                if pending:
+                    await asyncio.gather(*pending, return_exceptions=True)
+                pending = set()
+                break
+
+        return [r for r in results if r is not None]
 
 
 def lock_unlock(action: str, scope: Scope, servers: t.List[Server], applicant=None, identity=None):
@@ -166,6 +171,29 @@ def _rebind_servers(servers: t.List[Server]) -> t.List[Server]:
     return rebound
 
 
+def _probe_unrouted_candidates(servers: t.List[Server]) -> None:
+    """Discover direct gates on-the-fly for newly joined peers that lack a route yet."""
+    if not has_app_context() or current_app.testing or getattr(current_app, 'dm', None) is None:
+        return
+    try:
+        from dimensigon.use_cases.routing import check_gates
+        from dimensigon.domain.entities.route import RouteContainer
+        dirty = False
+        for srv in servers:
+            if getattr(srv, '_me', False):
+                continue
+            r = getattr(srv, 'route', None)
+            if r is None or (r.gate is None and r.proxy_server is None):
+                rc = check_gates(srv, timeout=1.0, retries=1, delay=0)
+                if isinstance(rc, RouteContainer):
+                    srv.set_route(rc)
+                    dirty = True
+        if dirty:
+            db.session.commit()
+    except Exception:
+        db.session.rollback()
+
+
 def _acquire_catalog_quorum_lock(scope: Scope, candidate_servers: t.List[Server],
                                  applicant=None, retries: int = 0, delay: float = 0.5,
                                  identity=None) -> t.Tuple[t.Any, t.List[Server]]:
@@ -181,6 +209,7 @@ def _acquire_catalog_quorum_lock(scope: Scope, candidate_servers: t.List[Server]
 
     for attempt in range(1, max_attempts + 1):
         candidate_servers = _rebind_servers(candidate_servers)
+        _probe_unrouted_candidates(candidate_servers)
         catalog_ver = Catalog.max_catalog(str)
         prevent_responses = run(
             request_locker(
@@ -259,7 +288,11 @@ def locker_scope_enabled(scope: Scope):
     return not getattr(db.session.get(Locker, scope), 'disabled', None)
 
 
-def lock(scope: Scope, servers: t.List[Server] = None, applicant=None, retries=0, delay=3, identity=None) -> UUID:
+_lock_tls = threading.local()
+
+
+def lock(scope: Scope, servers: t.List[Server] = None, applicant=None, retries=0, delay=3,
+         identity=None, bypass: t.Union[t.List[Server], Server] = None) -> UUID:
     explicit_servers = servers is not None
     if servers is not None:
         servers = list(servers) if is_iterable_not_string(servers) else [servers]
@@ -268,10 +301,11 @@ def lock(scope: Scope, servers: t.List[Server] = None, applicant=None, retries=0
             explicit_servers = False
 
     if not explicit_servers and scope == Scope.CATALOG:
-        candidates = get_servers_from_scope(scope)
-        acquired_applicant, _ = _acquire_catalog_quorum_lock(
+        candidates = get_servers_from_scope(scope, bypass)
+        acquired_applicant, locked_srvs = _acquire_catalog_quorum_lock(
             scope, candidates, applicant=applicant, retries=retries, delay=delay, identity=identity
         )
+        _lock_tls.locked_servers = locked_srvs
         return acquired_applicant
 
     servers = servers or get_servers_from_scope(scope)
@@ -373,11 +407,12 @@ def lock_scope(scope: Scope, servers: t.Union[t.List[Server], Server] = None,
             explicit_servers = False
 
     if not explicit_servers and scope == Scope.CATALOG:
-        candidates = get_servers_from_scope(scope, bypass)
-        logger.debug(f"Requesting Quorum Lock on {scope.name} across candidates: {[s.name for s in candidates]}")
-        acquired_applicant, locked_servers = _acquire_catalog_quorum_lock(
-            scope, candidates, applicant=applicant, retries=retries, delay=delay, identity=identity
+        _lock_tls.locked_servers = None
+        acquired_applicant = lock(
+            scope, servers=None, applicant=applicant, retries=retries, delay=delay,
+            identity=identity, bypass=bypass,
         )
+        locked_servers = getattr(_lock_tls, 'locked_servers', None) or get_servers_from_scope(scope, bypass)
         peer_ids = [str(s.id) for s in locked_servers if not getattr(s, '_me', False)]
         committed = False
         try:

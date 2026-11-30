@@ -6,10 +6,74 @@ import pickle
 import typing as t
 
 import rsa
+from cryptography.exceptions import InvalidSignature
+from cryptography.hazmat.primitives import hashes, serialization
+from cryptography.hazmat.primitives.asymmetric import padding as _asym_padding
 
 from dimensigon.domain.entities import Server
 from dimensigon.utils.helpers import encrypt, decrypt
 from .exceptions import NotValidMessage
+
+_PUB_KEY_CACHE: dict = {}
+_PRIV_KEY_CACHE: dict = {}
+
+
+def _to_crypto_pub(pub_key: rsa.PublicKey):
+    cache_id = (pub_key.n, pub_key.e)
+    cached = _PUB_KEY_CACHE.get(cache_id)
+    if cached is None:
+        cached = serialization.load_pem_public_key(pub_key.save_pkcs1())
+        if len(_PUB_KEY_CACHE) > 256:
+            _PUB_KEY_CACHE.clear()
+        _PUB_KEY_CACHE[cache_id] = cached
+    return cached
+
+
+def _to_crypto_priv(priv_key: rsa.PrivateKey):
+    cache_id = (priv_key.n, priv_key.d)
+    cached = _PRIV_KEY_CACHE.get(cache_id)
+    if cached is None:
+        cached = serialization.load_pem_private_key(priv_key.save_pkcs1(), password=None)
+        if len(_PRIV_KEY_CACHE) > 256:
+            _PRIV_KEY_CACHE.clear()
+        _PRIV_KEY_CACHE[cache_id] = cached
+    return cached
+
+
+def _fast_rsa_encrypt(plaintext: bytes, pub_key: rsa.PublicKey) -> bytes:
+    if getattr(pub_key, 'n', 0).bit_length() >= 1024 and isinstance(pub_key, rsa.PublicKey):
+        return _to_crypto_pub(pub_key).encrypt(plaintext, _asym_padding.PKCS1v15())
+    return rsa.encrypt(plaintext, pub_key)
+
+
+def _fast_rsa_decrypt(ciphertext: bytes, priv_key: rsa.PrivateKey) -> bytes:
+    if getattr(priv_key, 'n', 0).bit_length() >= 1024 and isinstance(priv_key, rsa.PrivateKey):
+        try:
+            return _to_crypto_priv(priv_key).decrypt(ciphertext, _asym_padding.PKCS1v15())
+        except ValueError as exc:
+            raise rsa.pkcs1.DecryptionError("Decryption failed") from exc
+    return rsa.decrypt(ciphertext, priv_key=priv_key)
+
+
+def _fast_rsa_sign(message: bytes, priv_key: rsa.PrivateKey) -> bytes:
+    if getattr(priv_key, 'n', 0).bit_length() >= 1024 and isinstance(priv_key, rsa.PrivateKey):
+        return _to_crypto_priv(priv_key).sign(message, _asym_padding.PKCS1v15(), hashes.SHA512())
+    return rsa.sign(message, priv_key, 'SHA-512')
+
+
+def _fast_rsa_verify(message: bytes, signature: bytes, pub_key: rsa.PublicKey) -> None:
+    if getattr(pub_key, 'n', 0).bit_length() >= 1024 and isinstance(pub_key, rsa.PublicKey):
+        try:
+            _to_crypto_pub(pub_key).verify(signature, message, _asym_padding.PKCS1v15(), hashes.SHA512())
+            return
+        except InvalidSignature:
+            # Fall back once in case legacy caller signed with a non-SHA512 digest
+            try:
+                rsa.verify(message, signature, pub_key)
+                return
+            except rsa.pkcs1.VerificationError:
+                raise
+    rsa.verify(message, signature, pub_key)
 
 if t.TYPE_CHECKING:
     pass
@@ -88,7 +152,7 @@ def pack_msg(data,
         if not priv_key:
             raise ValueError('priv_key must be provided to decrypt cipher_key')
         else:
-            symmetric_key = rsa.decrypt(cipher_key, priv_key=priv_key)
+            symmetric_key = _fast_rsa_decrypt(cipher_key, priv_key=priv_key)
 
     # encrypt data
     if pub_key or symmetric_key:
@@ -107,9 +171,9 @@ def pack_msg(data,
     if source:
         msg.update(source=str(source.id) if isinstance(source, Server) else source)
     if pub_key and (new_symmetric_key or add_key):
-        msg.update(key=base64.b64encode(rsa.encrypt(new_symmetric_key or symmetric_key, pub_key)).decode('ascii'))
+        msg.update(key=base64.b64encode(_fast_rsa_encrypt(new_symmetric_key or symmetric_key, pub_key)).decode('ascii'))
     if priv_key:
-        signature = rsa.sign(json.dumps(msg, sort_keys=True).encode('ascii'), priv_key, 'SHA-512')
+        signature = _fast_rsa_sign(json.dumps(msg, sort_keys=True).encode('ascii'), priv_key)
         msg.update(signature=base64.b64encode(signature).decode('ascii'))
     return msg
 
@@ -148,14 +212,14 @@ def unpack_msg(msg, pub_key: rsa.PublicKey = None, priv_key: rsa.PrivateKey = No
         signature = base64.b64decode(msg.get('signature').encode('ascii'))
         msg_to_validate = copy.deepcopy(msg)
         msg_to_validate.pop('signature')
-        rsa.verify(json.dumps(msg_to_validate, sort_keys=True).encode('ascii'), signature, pub_key)
+        _fast_rsa_verify(json.dumps(msg_to_validate, sort_keys=True).encode('ascii'), signature, pub_key)
 
     cipher_key = base64.b64decode(msg.get('key', '').encode('ascii')) or cipher_key
     if cipher_key:
         if not priv_key:
             raise ValueError('No private key specified to decrpyt cipher_key')
         else:
-            symmetric_key = rsa.decrypt(cipher_key, priv_key)
+            symmetric_key = _fast_rsa_decrypt(cipher_key, priv_key)
 
     enveloped_data = msg.get('enveloped_data')
 

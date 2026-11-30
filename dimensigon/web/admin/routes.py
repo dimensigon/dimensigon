@@ -1,6 +1,7 @@
 """
 Admin routes for DM-WebManager dashboard
 """
+import os
 import time
 
 from flask import Blueprint, render_template, redirect, url_for, request, jsonify, make_response, g
@@ -11,6 +12,7 @@ from flask_jwt_extended import (
 )
 
 from collections import defaultdict
+from dimensigon.web.shared_state import increment
 
 from datetime import datetime, timedelta, timezone
 
@@ -153,6 +155,7 @@ def login():
 
     # Successful authentication: reset the failure counter for this key.
     _login_clear(throttle_key)
+    g.current_user = user
 
     access_token = create_access_token(identity=str(user.id), fresh=True)
     refresh_token = create_refresh_token(identity=str(user.id))
@@ -965,7 +968,8 @@ def toggle_schedule(schedule_id):
 @require_role('administrator')
 def audit_log_list():
     """Return paginated, filterable audit log entries."""
-    from dimensigon.domain.entities.audit import AuditEntry
+    from dimensigon.domain.entities.audit import AuditEntry, ensure_audit_schema
+    ensure_audit_schema(db.engine)
 
     page = request.args.get('page', 1, type=int)
     per_page = request.args.get('per_page', 50, type=int)
@@ -1013,13 +1017,15 @@ def audit_log_list():
     return jsonify({
         'entries': [
             {
-                'id': e.id,
+                'id': str(e.id),
                 'timestamp': e.timestamp.strftime('%Y-%m-%dT%H:%M:%SZ') if e.timestamp else None,
                 'username': e.username,
                 'action': e.action,
                 'resource_type': e.resource_type,
                 'resource_id': e.resource_id,
                 'ip_address': e.ip_address,
+                'prev_hash': e.prev_hash,
+                'entry_hash': e.entry_hash,
             }
             for e in entries
         ],
@@ -1027,6 +1033,15 @@ def audit_log_list():
         'page': page,
         'per_page': per_page,
     }), 200
+
+
+@admin_routes_bp.route('/api/audit/verify', methods=['GET'])
+@require_role('administrator')
+def audit_log_verify():
+    """Verify cryptographic SHA-256 hash-chain integrity of the local audit log."""
+    from dimensigon.domain.entities.audit import verify_audit_chain
+    result = verify_audit_chain(db.session)
+    return jsonify(result), (200 if result.get('valid') else 409)
 
 
 # --- Webhook CRUD API ---
@@ -1253,6 +1268,8 @@ _AI_RATE_WINDOW = 3600  # per hour (seconds)
 
 def _check_ai_rate_limit(user_id):
     """Return True if the user is within the rate limit, False otherwise."""
+    if os.getenv("DIMENSIGON_REDIS_URL") or os.getenv("REDIS_URL"):
+        return increment(f"dm:ai-rate:{user_id}", _AI_RATE_WINDOW) <= _AI_RATE_LIMIT
     now = time.time()
     # Prune old entries outside the window
     _ai_rate_limits[user_id] = [

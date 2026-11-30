@@ -4,7 +4,7 @@ from flask_restful import Resource
 
 from dimensigon.domain.entities import Server
 from dimensigon.web import errors, db
-from dimensigon.web.decorators import securizer, forward_or_dispatch, lock_catalog, validate_schema
+from dimensigon.web.decorators import securizer, forward_or_dispatch, lock_catalog, validate_schema, audit_log
 from dimensigon.web.helpers import filter_query, check_param_in_uri, get_or_raise
 from dimensigon.web.json_schemas import server_patch, servers_delete
 
@@ -27,6 +27,7 @@ class ServerList(Resource):
     @securizer
     @validate_schema(servers_delete)
     @lock_catalog
+    @audit_log('server.delete', 'Server')
     def delete(self):
         servers = [get_or_raise(Server, s_id) for s_id in request.get_json()['server_ids']]
         for server in servers:

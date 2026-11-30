@@ -6,7 +6,7 @@ from sqlalchemy import select, func
 from dimensigon.domain.entities import Orchestration
 from dimensigon.utils.helpers import is_iterable_not_string
 from dimensigon.web import db
-from dimensigon.web.decorators import securizer, forward_or_dispatch, validate_schema, lock_catalog
+from dimensigon.web.decorators import securizer, forward_or_dispatch, validate_schema, lock_catalog, audit_log
 from dimensigon.web.helpers import filter_query, check_param_in_uri, get_or_raise
 from dimensigon.web.json_schemas import orchestration_post, orchestration_patch
 
@@ -28,6 +28,7 @@ class OrchestrationList(Resource):
     @securizer
     @validate_schema(orchestration_post)
     @lock_catalog
+    @audit_log('orchestration.create', 'Orchestration')
     def post(self):
         json_data = request.get_json()
         generated_version = False
@@ -59,6 +60,7 @@ class OrchestrationResource(Resource):
     @securizer
     @validate_schema(orchestration_patch)
     @lock_catalog
+    @audit_log('orchestration.update', 'Orchestration')
     def patch(self, orchestration_id):
         o = get_or_raise(Orchestration, orchestration_id)
         for k, v in request.get_json().items():

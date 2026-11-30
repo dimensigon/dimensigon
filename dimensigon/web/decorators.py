@@ -18,7 +18,7 @@ from jsonschema import validate
 from dimensigon import defaults
 from sqlalchemy import select
 
-from dimensigon.domain.entities import Server, Scope, User, Locker, State, Gate
+from dimensigon.domain.entities import Server, Scope, User, Locker, State, Gate, Route
 from dimensigon.network.exceptions import NotValidMessage
 from dimensigon.use_cases.lock import lock_scope
 from dimensigon.utils.helpers import get_now
@@ -120,8 +120,47 @@ def _proxy_request(request: 'flask.Request', destination: Server, verify=False) 
 
     kwargs['cookies'] = cookies
 
-    connect_timeout = float(os.environ.get('DM_PROXY_CONNECT_TIMEOUT', defaults.PROXY_CONNECT_TIMEOUT))
-    return requests.request(request.method, url, verify=verify, timeout=(connect_timeout, defaults.TIMEOUT_REQUEST), **kwargs)
+    route = getattr(destination, 'route', None)
+    has_backup = bool(isinstance(route, Route) and route.has_backup())
+    default_connect_timeout = float(os.environ.get('DM_PROXY_CONNECT_TIMEOUT', defaults.PROXY_CONNECT_TIMEOUT))
+    fast_connect_timeout = float(os.environ.get('DM_FAST_CONNECT_TIMEOUT', defaults.FAST_CONNECT_TIMEOUT))
+    primary_connect_timeout = min(default_connect_timeout, fast_connect_timeout) if has_backup else default_connect_timeout
+
+    try:
+        return requests.request(
+            request.method,
+            url,
+            verify=verify,
+            timeout=(primary_connect_timeout, defaults.TIMEOUT_REQUEST),
+            **kwargs,
+        )
+    except (requests.exceptions.ConnectTimeout, requests.exceptions.ConnectionError):
+        if has_backup and route.promote_backup():
+            try:
+                db.session.commit()
+            except Exception:
+                db.session.rollback()
+            backup_url = destination.url() + request.full_path
+            forwarder_logger.warning(
+                f"Reactive failover for {destination}: primary unreachable, retrying via {destination.route}"
+            )
+            if getattr(current_app, 'dm', None) and getattr(current_app.dm, 'route_manager', None):
+                try:
+                    current_app.dm.route_manager.refresh_table(
+                        discover_new_neighbours=False,
+                        check_current_neighbours=True,
+                        max_num_discovery=None,
+                    )
+                except Exception:
+                    pass
+            return requests.request(
+                request.method,
+                backup_url,
+                verify=verify,
+                timeout=(default_connect_timeout, defaults.TIMEOUT_REQUEST),
+                **kwargs,
+            )
+        raise
 
 
 def set_source():
@@ -440,33 +479,83 @@ def run_as(username: str):
 
 
 def audit_log(action, resource_type=None):
-    """Decorator to log user actions to the audit trail."""
+    """Decorator to log user actions to the tamper-evident audit trail."""
     def decorator(f):
         @functools.wraps(f)
         def wrapper(*args, **kwargs):
             result = f(*args, **kwargs)
             try:
-                from dimensigon.domain.entities.audit import AuditEntry
-                from flask import request, g
+                status_code = 200
+                if isinstance(result, Response):
+                    status_code = result.status_code
+                elif isinstance(result, tuple) and len(result) >= 2 and isinstance(result[1], int):
+                    status_code = result[1]
+                # Do not record rejected/unauthenticated 4xx/5xx attempts as successful actions
+                if status_code >= 400:
+                    return result
+
+                from dimensigon.domain.entities.audit import AuditEntry, ensure_audit_schema
                 from flask_jwt_extended import get_jwt_identity
 
+                ensure_audit_schema(db.engine)
+
                 user_id = None
-                try:
-                    identity = get_jwt_identity()
-                    if identity:
-                        user_id = str(identity)
-                except Exception:
-                    pass
+                current_user = getattr(g, 'current_user', None)
+                if current_user is not None and getattr(current_user, 'id', None):
+                    user_id = str(current_user.id)
+                else:
+                    try:
+                        identity = get_jwt_identity()
+                        if identity:
+                            user_id = str(identity)
+                    except Exception:
+                        pass
+
+                username = getattr(current_user, 'name', None)
+                if not username and user_id:
+                    try:
+                        u_obj = db.session.get(User, user_id)
+                        if u_obj is not None:
+                            username = u_obj.name
+                    except Exception:
+                        pass
+                req_json = request.get_json(silent=True)
+                if not username and isinstance(req_json, dict):
+                    username = req_json.get('username')
+
+                res_id = (
+                    kwargs.get('orchestration_id')
+                    or kwargs.get('action_template_id')
+                    or kwargs.get('server_id')
+                    or kwargs.get('user_id')
+                )
+                if not res_id and 'name' in kwargs:
+                    res_id = f"{kwargs.get('scope', 'global')}/{kwargs['name']}"
+                elif not res_id and isinstance(req_json, dict) and req_json.get('name'):
+                    scope_prefix = f"{req_json['scope']}/" if 'scope' in req_json else ''
+                    res_id = f"{scope_prefix}{req_json['name']}"
+
+                now_ts = get_now()
+                last_entry = db.session.execute(
+                    select(AuditEntry).order_by(AuditEntry.timestamp.desc(), AuditEntry.id.desc()).limit(1)
+                ).scalars().first()
+                prev_hash = getattr(last_entry, 'entry_hash', None) or 'GENESIS'
+                entry_hash = AuditEntry.compute_hash(
+                    prev_hash, now_ts, user_id, username, action, resource_type, res_id
+                )
 
                 entry = AuditEntry(
+                    timestamp=now_ts,
                     user_id=user_id,
-                    username=getattr(getattr(g, 'current_user', None), 'name', None),
+                    username=username,
                     action=action,
                     resource_type=resource_type,
-                    resource_id=kwargs.get('orchestration_id') or kwargs.get('server_id') or kwargs.get('user_id'),
+                    resource_id=str(res_id) if res_id is not None else None,
                     details={'method': request.method, 'path': request.path},
                     ip_address=request.remote_addr,
                     user_agent=str(request.user_agent),
+                    prev_hash=prev_hash,
+                    entry_hash=entry_hash,
                 )
                 db.session.add(entry)
                 db.session.commit()

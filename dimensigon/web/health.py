@@ -77,6 +77,27 @@ def health_check():
     return jsonify(payload), 200
 
 
+@health_bp.route('/beat', methods=['POST'])
+def health_beat():
+    """Lightweight 5-second mesh neighbour heartbeat endpoint."""
+    data = request.get_json(silent=True) or {}
+    sender_id = data.get('server_id') or request.headers.get('D-Source')
+    if sender_id:
+        sender_id = str(sender_id).split(':', 1)[0]
+        try:
+            from flask import current_app
+            from dimensigon.utils.helpers import get_now
+            if hasattr(current_app, 'dm') and current_app.dm and hasattr(current_app.dm, 'cluster_manager'):
+                current_app.dm.cluster_manager.put(sender_id, get_now(), block=False)
+        except Exception:
+            pass
+    return jsonify({
+        'status': 'ok',
+        'node': _get_node_name(),
+        'ts': time.time(),
+    }), 200
+
+
 def _check_db():
     """Quick DB connectivity check."""
     try:

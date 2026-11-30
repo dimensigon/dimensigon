@@ -38,8 +38,8 @@ from dimensigon.utils.helpers import get_distributed_entities, is_iterable_not_s
 from dimensigon.utils.var_context import Context
 from dimensigon.web import db, executor, errors, threading
 from dimensigon.web.api_1_0 import api_bp
-from dimensigon.web.decorators import securizer, forward_or_dispatch, validate_schema, lock_catalog, log_time
-from dimensigon.web.helpers import check_param_in_uri, normalize_hosts, search
+from dimensigon.web.decorators import securizer, forward_or_dispatch, validate_schema, lock_catalog, log_time, audit_log
+from dimensigon.web.helpers import check_param_in_uri, normalize_hosts, search, get_or_raise
 from dimensigon.web.json_schemas import launch_command_post, routes_post, routes_patch, \
     launch_orchestration_post, send_post, orchestration_full, manager_server_ignore_lock_post
 
@@ -163,6 +163,7 @@ _lock_add_node = threading.Lock()
 @api_bp.route('/join/acknowledge/<server_id>', methods=['POST'])
 @jwt_required()
 @lock_catalog
+@audit_log('server.join', 'Server')
 def join_acknowledge(server_id):
     global fetched_catalog
     server_data = servers_to_be_created.get(server_id, None)
@@ -487,8 +488,9 @@ def cluster_out(server_id):
 def routes():
     if request.method == 'GET':
         route_table = []
+        inc_metrics = check_param_in_uri('metrics') or request.args.get('metrics', '').lower() in ('1', 'true', 'yes')
         for route in db.session.execute(select(Route).join(Server.route).order_by(Server.name).where(Server.deleted == False)).scalars().all():
-            route_table.append(route.to_json(human=check_param_in_uri('human')))
+            route_table.append(route.to_json(human=check_param_in_uri('human'), include_metrics=inc_metrics))
         data = {'route_list': route_table}
         data.update(server=dict(name=g.server.name, id=str(g.server.id)))
         return data
@@ -577,6 +579,7 @@ def launch_operation():
 @jwt_required()
 @securizer
 @validate_schema(launch_orchestration_post)
+@audit_log('orchestration.launch', 'Orchestration')
 def launch_orchestration(orchestration_id):
     data = request.get_json()
     if orchestration_id:
@@ -680,6 +683,7 @@ def wrap_sudo(user, cmd):
 @jwt_required()
 @securizer
 @validate_schema(launch_command_post)
+@audit_log('command.launch', 'Server')
 def launch_command():
     data = request.get_json()
 
@@ -791,6 +795,7 @@ def events(event_id):
 @securizer
 @validate_schema(orchestration_full)
 @lock_catalog
+@audit_log('orchestration.create', 'Orchestration')
 def orchestrations_full():
     json_data = request.get_json()
     json_steps = json_data.pop('steps')
@@ -865,3 +870,202 @@ def orchestrations_full():
         new_id_steps.append(rid2step[rid].id)
     resp_data.update({'step_ids': new_id_steps})
     return resp_data, 201
+
+
+
+def _require_audit_admin():
+    identity = get_jwt_identity()
+    if identity == '00000000-0000-0000-0000-000000000001':
+        return None
+    u = db.session.get(User, identity) if identity else None
+    if u is None or 'administrator' not in (u.groups or []):
+        raise errors.UserForbiddenError()
+    return u
+
+
+@api_bp.route('/audit', methods=['GET'])
+@forward_or_dispatch()
+@jwt_required()
+@securizer
+def api_audit_list():
+    from dimensigon.domain.entities.audit import AuditEntry, ensure_audit_schema
+    _require_audit_admin()
+    ensure_audit_schema(db.engine)
+
+    limit = min(request.args.get('limit', 50, type=int), 500)
+    stmt = select(AuditEntry).order_by(AuditEntry.timestamp.desc())
+    if request.args.get('action'):
+        stmt = stmt.where(AuditEntry.action == request.args.get('action'))
+    if request.args.get('user'):
+        stmt = stmt.where(AuditEntry.username == request.args.get('user'))
+    if request.args.get('resource_type'):
+        stmt = stmt.where(AuditEntry.resource_type == request.args.get('resource_type'))
+
+    rows = db.session.execute(stmt.limit(limit)).scalars().all()
+    return [r.to_dict() for r in rows], 200
+
+
+@api_bp.route('/audit/verify', methods=['GET'])
+@forward_or_dispatch()
+@jwt_required()
+@securizer
+def api_audit_verify():
+    from dimensigon.domain.entities.audit import verify_audit_chain
+    _require_audit_admin()
+    res = verify_audit_chain(db.session)
+    return res, (200 if res.get('valid') else 409)
+
+
+
+# --- Vault Versioning, Rollback & Secret Rotation API (v3.1) ---
+
+@api_bp.route('/vault/<string:scope>/<string:name>/versions', methods=['GET'])
+@forward_or_dispatch()
+@jwt_required()
+@securizer
+def vault_versions(scope, name):
+    from dimensigon.domain.entities.vault import VaultVersion, ensure_vault_auxiliary_tables
+    ensure_vault_auxiliary_tables(db.engine)
+    uid = str(get_jwt_identity())
+    # Ensure secret exists for this user (or had versions)
+    include_val = request.args.get('include_value', 'false').lower() in ('1', 'true', 'yes')
+    stmt = select(VaultVersion).where(
+        VaultVersion.user_id == uid,
+        VaultVersion.scope == scope,
+        VaultVersion.name == name,
+    ).order_by(VaultVersion.version_number.desc())
+    versions = db.session.execute(stmt).scalars().all()
+    if not versions:
+        # Check if Vault entry exists before versions were recorded; synthesize v1 view
+        v = db.session.get(Vault, (uid, scope, name))
+        if v is None or v.deleted:
+            raise errors.EntityNotFound("Vault", [uid, scope, name])
+        d = {
+            'user_id': uid,
+            'scope': scope,
+            'name': name,
+            'version': 1,
+            'author': None,
+            'created_at': v.last_modified_at.strftime('%Y-%m-%dT%H:%M:%SZ') if v.last_modified_at else None,
+        }
+        if include_val:
+            d['value'] = v.value
+        return [d], 200
+    return [ver.to_dict(include_value=include_val) for ver in versions], 200
+
+
+@api_bp.route('/vault/<string:scope>/<string:name>/rollback/<int:version_number>', methods=['POST'])
+@forward_or_dispatch()
+@jwt_required()
+@securizer
+@lock_catalog
+@audit_log('vault.rollback', 'Vault')
+def vault_rollback(scope, name, version_number):
+    from dimensigon.domain.entities.vault import VaultVersion, record_vault_version, ensure_vault_auxiliary_tables
+    ensure_vault_auxiliary_tables(db.engine)
+    uid = str(get_jwt_identity())
+    target_ver = db.session.execute(
+        select(VaultVersion).where(
+            VaultVersion.user_id == uid,
+            VaultVersion.scope == scope,
+            VaultVersion.name == name,
+            VaultVersion.version_number == version_number,
+        )
+    ).scalars().first()
+    if target_ver is None:
+        raise errors.EntityNotFound("VaultVersion", [scope, name, version_number])
+
+    v = db.session.get(Vault, (uid, scope, name))
+    if v is None:
+        v = Vault(user_id=uid, scope=scope, name=name)
+        db.session.add(v)
+    v.deleted = False
+    v.value = target_ver.value
+    u = db.session.get(User, uid)
+    new_ver = record_vault_version(uid, scope, name, target_ver.value,
+                                   author=f"{getattr(u, 'name', uid)} (rollback->v{version_number})")
+    db.session.commit()
+    return {
+        'scope': scope,
+        'name': name,
+        'rolled_back_to': version_number,
+        'new_version': new_ver.version_number,
+    }, 200
+
+
+@api_bp.route('/vault/<string:scope>/<string:name>/rotate', methods=['POST'])
+@forward_or_dispatch()
+@jwt_required()
+@securizer
+@lock_catalog
+@audit_log('vault.rotate', 'Vault')
+def vault_rotate_now(scope, name):
+    from dimensigon.domain.entities.vault import generate_rotated_secret, record_vault_version
+    uid = str(get_jwt_identity())
+    v = get_or_raise(Vault, (uid, scope, name))
+    body = request.get_json(silent=True) or {}
+    length = int(body.get('secret_length', 32))
+    new_secret = body.get('value') if 'value' in body else generate_rotated_secret(length)
+    v.value = new_secret
+    u = db.session.get(User, uid)
+    ver = record_vault_version(uid, scope, name, new_secret, author=f"{getattr(u, 'name', uid)} (rotate)")
+    db.session.commit()
+    return {
+        'scope': scope,
+        'name': name,
+        'version': ver.version_number,
+        'rotated_at': ver.created_at.strftime('%Y-%m-%dT%H:%M:%SZ') if ver.created_at else None,
+    }, 200
+
+
+@api_bp.route('/vault/<string:scope>/<string:name>/rotation', methods=['GET', 'PUT', 'DELETE'])
+@forward_or_dispatch()
+@jwt_required()
+@securizer
+def vault_rotation_policy(scope, name):
+    from dimensigon.domain.entities.vault import VaultRotationPolicy, ensure_vault_auxiliary_tables
+    from dimensigon.use_cases.scheduler import compute_next_run
+    ensure_vault_auxiliary_tables(db.engine)
+    uid = str(get_jwt_identity())
+
+    policy = db.session.execute(
+        select(VaultRotationPolicy).where(
+            VaultRotationPolicy.user_id == uid,
+            VaultRotationPolicy.scope == scope,
+            VaultRotationPolicy.name == name,
+        )
+    ).scalars().first()
+
+    if request.method == 'GET':
+        if policy is None:
+            raise errors.EntityNotFound("VaultRotationPolicy", [scope, name])
+        return policy.to_dict(), 200
+
+    if request.method == 'DELETE':
+        if policy is None:
+            raise errors.EntityNotFound("VaultRotationPolicy", [scope, name])
+        db.session.delete(policy)
+        db.session.commit()
+        return {}, 204
+
+    # PUT
+    get_or_raise(Vault, (uid, scope, name))
+    body = request.get_json(silent=True) or {}
+    cron_expr = body.get('cron_expr')
+    if not cron_expr:
+        return {'error': "'cron_expr' is required"}, 400
+    try:
+        next_dt = compute_next_run(cron_expr)
+    except Exception as exc:
+        return {'error': f"Invalid cron_expr: {exc}"}, 400
+
+    if policy is None:
+        policy = VaultRotationPolicy(user_id=uid, scope=scope, name=name, cron_expr=cron_expr)
+        db.session.add(policy)
+    policy.cron_expr = cron_expr
+    policy.secret_length = int(body.get('secret_length', policy.secret_length or 32))
+    policy.orchestration_id = body.get('orchestration_id', policy.orchestration_id)
+    policy.enabled = bool(body.get('enabled', True))
+    policy.next_rotation_at = next_dt
+    db.session.commit()
+    return policy.to_dict(), 200

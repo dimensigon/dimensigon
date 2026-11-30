@@ -59,3 +59,4 @@ httpx>=0.27.0,<1.0.0  # HTTP client for HeliosDB SDK
 # starts fine even if this dependency or its keys are absent. Pinned here for
 # production billing deployments.
 stripe>=9.0.0,<13.0.0
+redis>=5.0,<6

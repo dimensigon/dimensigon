@@ -296,8 +296,14 @@ class Server(UUIDistributedEntityMixin, SoftDeleteMixin, db.Model):
 
             if gates is None:
                 gates = [(ip, defaults.DEFAULT_PORT) for ip in get_ips()]
+            import os as _os
+            env_granules = list(dict.fromkeys(
+                gr.strip() for gr in _os.environ.get('DM_GRANULES', '').split(',')
+                if gr.strip() and gr.strip() != 'all'
+            ))
             server = Server(name=server_name,
                             gates=gates,
+                            granules=env_granules or None,
                             me=True)
             logger.info(f'Creating Server {server.name} with the following gates: {gates}')
             session.add(server)

@@ -15,6 +15,7 @@ from flask_jwt_extended import (
 )
 
 from dimensigon.web import db
+from dimensigon.web.shared_state import delete, get_value, set_value
 
 # Role hierarchy: administrator > operator > readonly
 ROLE_HIERARCHY = {
@@ -33,10 +34,14 @@ class TokenBlacklist:
         self._lock = threading.Lock()
 
     def add(self, jti, expires_at):
+        ttl = max(1, int(float(expires_at) - time.time()))
+        set_value(f"dm:revoked:{jti}", "1", ttl)
         with self._lock:
             self._blacklist[jti] = expires_at
 
     def is_blacklisted(self, jti):
+        if get_value(f"dm:revoked:{jti}") is not None:
+            return True
         self._cleanup()
         return jti in self._blacklist
 
