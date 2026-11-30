@@ -18,7 +18,7 @@ _initialized_vault_engines = set()
 
 
 class EncryptedVaultValue(TypeDecorator):
-    """Encrypts Vault values at rest using Fernet (default) or AES-256-GCM."""
+    """Encrypts Vault values at rest using Post-Quantum safe AES-256-GCM (default) or Fernet."""
 
     impl = Text
     cache_ok = True

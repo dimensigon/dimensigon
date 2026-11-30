@@ -19,10 +19,14 @@ from dimensigon.domain.entities.audit import verify_audit_chain
 from dimensigon.domain.entities.vault import VaultRotationPolicy
 from dimensigon.network.encryptation import pack_msg, unpack_msg
 from dimensigon.security.keystore import (
+    AWSKMSKeyProvider,
+    AzureKeyVaultKeyProvider,
     EnvKeyProvider,
+    GCPKMSKeyProvider,
     PKCS11KeyProvider,
     decrypt_vault_value,
     encrypt_vault_value,
+    get_key_provider,
     reset_key_provider_cache,
 )
 from dimensigon.use_cases.routing import RouteManager
@@ -102,7 +106,7 @@ class TestDimensigon310Features(TestCase):
         self.assertNotIn('enveloped_data', req_kwargs['json'])
 
     def test_vault_encryption_at_rest_fernet_aesgcm_and_legacy_migration(self):
-        """Vault values are encrypted at rest (never plaintext in SQLite) and legacy PickleType rows auto-migrate."""
+        """Vault values default to PQ-safe AES-256-GCM at rest while preserving Fernet & legacy PickleType reads."""
         v = Vault(user=self.root, scope='global', name='db_password', value='super-secret-cleartext-999')
         db.session.add(v)
         db.session.commit()
@@ -114,18 +118,19 @@ class TestDimensigon310Features(TestCase):
             raw_str = raw_val.decode('utf-8', errors='replace')
         else:
             raw_str = str(raw_val)
-        self.assertTrue(raw_str.startswith('FERNET:v1:gAAAAA'), f"Unexpected raw vault value: {raw_str}")
+        self.assertTrue(raw_str.startswith('AESGCM:v1:'), f"Expected AESGCM:v1: default, got: {raw_str}")
         self.assertNotIn('super-secret-cleartext-999', raw_str)
 
         db.session.expire_all()
         loaded = db.session.get(Vault, (str(self.root.id), 'global', 'db_password'))
         self.assertEqual(loaded.value, 'super-secret-cleartext-999')
 
-        # Test AES-256-GCM cipher mode
-        with mock.patch.dict(os.environ, {'DM_VAULT_CIPHER': 'aes256gcm'}):
-            ct = encrypt_vault_value({'token': 'aes-gcm-secret'})
-            self.assertTrue(ct.startswith('AESGCM:v1:'))
-            self.assertEqual(decrypt_vault_value(ct), {'token': 'aes-gcm-secret'})
+        # Test explicit Fernet cipher mode & backward-compatible Fernet read
+        with mock.patch.dict(os.environ, {'DM_VAULT_CIPHER': 'fernet'}):
+            ct_fernet = encrypt_vault_value({'token': 'fernet-compat-secret'})
+            self.assertTrue(ct_fernet.startswith('FERNET:v1:gAAAAA'))
+        # Even when default is AES-256-GCM, existing FERNET:v1: values decrypt transparently
+        self.assertEqual(decrypt_vault_value(ct_fernet), {'token': 'fernet-compat-secret'})
 
         # Test legacy PickleType BLOB transparent fallback
         legacy_blob = pickle.dumps('legacy-v300-pickle-secret')
@@ -178,6 +183,137 @@ class TestDimensigon310Features(TestCase):
             self.assertEqual(len(provider.derive_kek()), 32)
             ct_hsm = encrypt_vault_value('hsm-protected-secret')
             self.assertEqual(decrypt_vault_value(ct_hsm), 'hsm-protected-secret')
+        reset_key_provider_cache()
+
+    def test_cloud_kms_key_providers_aws_gcp_azure(self):
+        """AWS KMS, GCP Cloud KMS, and Azure Key Vault envelope KeyProviders wrap/unwrap and cache DEKs cleanly."""
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            # 1. AWS KMS (generate_data_key + 0600 dek file + reload via decrypt + memory cache)
+            aws_dek_file = os.path.join(tmpdir, 'aws.dek')
+            aws_raw_key = b'A' * 32
+            aws_wrapped_blob = b'aws-kms-ciphertext-blob'
+
+            fake_kms_client = mock.MagicMock()
+            fake_kms_client.generate_data_key.return_value = {
+                'Plaintext': aws_raw_key,
+                'CiphertextBlob': aws_wrapped_blob,
+            }
+            fake_kms_client.decrypt.return_value = {'Plaintext': aws_raw_key}
+            fake_kms_client.encrypt.return_value = {'CiphertextBlob': aws_wrapped_blob}
+
+            fake_boto3 = types.ModuleType('boto3')
+            fake_boto3.client = mock.MagicMock(return_value=fake_kms_client)
+
+            with mock.patch.dict(sys.modules, {'boto3': fake_boto3}), mock.patch.dict(
+                os.environ,
+                {
+                    'DM_KEY_PROVIDER': 'aws-kms',
+                    'DM_AWS_KMS_KEY_ID': 'arn:aws:kms:eu-west-1:123456789012:key/demo-key',
+                    'DM_AWS_REGION': 'eu-west-1',
+                    'DM_KMS_DEK_FILE': aws_dek_file,
+                },
+            ):
+                reset_key_provider_cache()
+                prov_aws = get_key_provider()
+                self.assertIsInstance(prov_aws, AWSKMSKeyProvider)
+                ct_aws = encrypt_vault_value({'cloud': 'aws', 'secret': 'pq-aes256'})
+                self.assertTrue(ct_aws.startswith('AESGCM:v1:'))
+                # Cached in memory -> no decrypt call yet, 0600 file written
+                self.assertEqual(fake_kms_client.generate_data_key.call_count, 1)
+                self.assertEqual(fake_kms_client.decrypt.call_count, 0)
+                self.assertEqual(os.stat(aws_dek_file).st_mode & 0o777, 0o600)
+                self.assertEqual(decrypt_vault_value(ct_aws), {'cloud': 'aws', 'secret': 'pq-aes256'})
+
+                # Simulate process restart -> loads wrapped DEK file and calls KMS decrypt once
+                reset_key_provider_cache()
+                self.assertEqual(decrypt_vault_value(ct_aws), {'cloud': 'aws', 'secret': 'pq-aes256'})
+                self.assertEqual(fake_kms_client.decrypt.call_count, 1)
+
+            # 2. GCP Cloud KMS (stateless DM_KMS_WRAPPED_DEK mode + AAD verification)
+            gcp_raw_key = b'G' * 32
+            gcp_wrapped_b64 = base64.b64encode(b'gcp-kms-wrapped-dek').decode('ascii')
+
+            fake_gcp_client = mock.MagicMock()
+            fake_gcp_client.decrypt.return_value = types.SimpleNamespace(plaintext=gcp_raw_key)
+            fake_gcp_client.encrypt.return_value = types.SimpleNamespace(ciphertext=b'gcp-kms-wrapped-dek')
+
+            fake_google = types.ModuleType('google')
+            fake_google_cloud = types.ModuleType('google.cloud')
+            fake_google_kms = types.ModuleType('google.cloud.kms')
+            fake_google_kms.KeyManagementServiceClient = mock.MagicMock(return_value=fake_gcp_client)
+            fake_google_cloud.kms = fake_google_kms
+            fake_google.cloud = fake_google_cloud
+
+            with mock.patch.dict(
+                sys.modules,
+                {'google': fake_google, 'google.cloud': fake_google_cloud, 'google.cloud.kms': fake_google_kms},
+            ), mock.patch.dict(
+                os.environ,
+                {
+                    'DM_KEY_PROVIDER': 'gcp-kms',
+                    'DM_GCP_KMS_KEY_NAME': 'projects/p1/locations/eu/keyRings/kr1/cryptoKeys/k1',
+                    'DM_KMS_WRAPPED_DEK': gcp_wrapped_b64,
+                },
+            ):
+                reset_key_provider_cache()
+                prov_gcp = get_key_provider()
+                self.assertIsInstance(prov_gcp, GCPKMSKeyProvider)
+                ct_gcp = encrypt_vault_value('gcp-kms-protected-secret')
+                self.assertEqual(decrypt_vault_value(ct_gcp), 'gcp-kms-protected-secret')
+                self.assertEqual(fake_gcp_client.decrypt.call_count, 1)
+
+            # 3. Azure Key Vault (wrap_key / unwrap_key via DM_AZURE_KV_URL + DM_AZURE_KV_KEY_NAME)
+            az_dek_file = os.path.join(tmpdir, 'azure.dek')
+            az_wrapped = b'azure-kv-wrapped-dek'
+            captured_raw = {}
+
+            def fake_wrap(alg, pt):
+                captured_raw['pt'] = pt
+                return types.SimpleNamespace(encrypted_key=az_wrapped)
+
+            def fake_unwrap(alg, ct):
+                self.assertEqual(ct, az_wrapped)
+                return types.SimpleNamespace(key=captured_raw['pt'])
+
+            fake_crypto_client = mock.MagicMock()
+            fake_crypto_client.wrap_key.side_effect = fake_wrap
+            fake_crypto_client.unwrap_key.side_effect = fake_unwrap
+
+            fake_azure = types.ModuleType('azure')
+            fake_az_id = types.ModuleType('azure.identity')
+            fake_az_id.DefaultAzureCredential = mock.MagicMock(return_value='cred')
+            fake_az_kv = types.ModuleType('azure.keyvault')
+            fake_az_kv_keys = types.ModuleType('azure.keyvault.keys')
+            fake_az_kv_crypto = types.ModuleType('azure.keyvault.keys.crypto')
+            fake_az_kv_crypto.CryptographyClient = mock.MagicMock(return_value=fake_crypto_client)
+
+            with mock.patch.dict(
+                sys.modules,
+                {
+                    'azure': fake_azure,
+                    'azure.identity': fake_az_id,
+                    'azure.keyvault': fake_az_kv,
+                    'azure.keyvault.keys': fake_az_kv_keys,
+                    'azure.keyvault.keys.crypto': fake_az_kv_crypto,
+                },
+            ), mock.patch.dict(
+                os.environ,
+                {
+                    'DM_AZURE_KV_URL': 'https://dm-vault.vault.azure.net',
+                    'DM_AZURE_KV_KEY_NAME': 'dm-master-kek',
+                    'DM_KMS_DEK_FILE': az_dek_file,
+                },
+            ):
+                reset_key_provider_cache()
+                prov_az = get_key_provider()
+                self.assertIsInstance(prov_az, AzureKeyVaultKeyProvider)
+                self.assertEqual(prov_az.key_id, 'https://dm-vault.vault.azure.net/keys/dm-master-kek')
+                ct_az = encrypt_vault_value('azure-kv-protected-secret')
+                reset_key_provider_cache()
+                self.assertEqual(decrypt_vault_value(ct_az), 'azure-kv-protected-secret')
+                self.assertEqual(fake_crypto_client.unwrap_key.call_count, 1)
         reset_key_provider_cache()
 
     @mock.patch('dimensigon.use_cases.lock.lock')

@@ -5,6 +5,14 @@ All notable changes to Dimensigon will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [3.1.1] - 2026-11-30
+
+### Added
+- **Cloud KMS KeyProvider Adapters (`AWS KMS`, `GCP Cloud KMS`, `Azure Key Vault`)**: Added `AWSKMSKeyProvider` (`DM_KEY_PROVIDER=aws-kms`, `DM_AWS_KMS_KEY_ID`), `GCPKMSKeyProvider` (`DM_KEY_PROVIDER=gcp-kms`, `DM_GCP_KMS_KEY_NAME`), and `AzureKeyVaultKeyProvider` (`DM_KEY_PROVIDER=azure-kv`, `DM_AZURE_KV_KEY_ID` or `DM_AZURE_KV_URL` + `DM_AZURE_KV_KEY_NAME`) using envelope-encrypted DEKs (`0600` `.dek` file or stateless `DM_KMS_WRAPPED_DEK` + `DM_KMS_CACHE_TTL` process-memory cache).
+
+### Changed
+- **Post-Quantum Safe `AES-256-GCM` Default Cipher at Rest**: Changed `DEFAULT_VAULT_CIPHER` in `dimensigon/security/keystore.py` from `fernet` (`AES-128-CBC`) to `aes256gcm` (`AES-256-GCM` AEAD, ~128-bit post-quantum security under Grover's algorithm), while preserving 100% transparent read compatibility for existing `FERNET:v1:` and legacy `PickleType` records (`DM_VAULT_CIPHER=fernet` remains available as an explicit opt-in).
+
 ## [3.1.0] - 2026-11-30
 
 ### Added
